@@ -1121,6 +1121,27 @@
       },
       "source": "manual",
       "sourceReference": null
+    },
+    {
+      "id": "WI-0046",
+      "title": "Pin workflow actions to commits",
+      "description": "Name every external GitHub Action by commit instead of a movable tag.",
+      "tags": [],
+      "priority": "medium",
+      "status": "complete",
+      "attachments": [],
+      "createdAt": "2026-12-27T21:31:18.000Z",
+      "updatedAt": "2026-12-27T21:31:24.000Z",
+      "createdBy": "claude-code",
+      "createdByActor": {
+        "kind": "agent",
+        "id": "claude-code",
+        "provider": "anthropic",
+        "model": "unknown",
+        "runtime": "claude-code"
+      },
+      "source": "manual",
+      "sourceReference": null
     }
   ]
 }

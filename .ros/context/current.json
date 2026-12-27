@@ -4,7 +4,7 @@
   "repository": "arca",
   "actor": "ros-bootstrap",
   "startedAt": "2026-10-08T07:50:21.907Z",
-  "updatedAt": "2026-11-26T00:34:59.000Z",
+  "updatedAt": "2026-12-27T21:31:24.000Z",
   "baselineDirtyPaths": [],
   "workItems": [
     {
@@ -1983,6 +1983,47 @@
         }
       },
       "completedAt": "2026-11-26T00:34:59.000Z"
+    },
+    {
+      "id": "WI-0046",
+      "type": "task",
+      "state": "complete",
+      "semanticState": "complete",
+      "evidence": [
+        {
+          "type": "implementation",
+          "path": ".github/workflows/release.yml"
+        },
+        {
+          "type": "tests",
+          "path": "docs/evidence/WI-0046-action-pins.txt"
+        }
+      ],
+      "updatedAt": "2026-12-27T21:31:24.000Z",
+      "telemetryExecutionIds": [
+        "EXE-20261227T213119750Z-7955946f"
+      ],
+      "latestCheckpoint": {
+        "id": "6d588494a14480fb2d6482e2",
+        "recordedAt": "2026-12-27T21:31:23.000Z",
+        "executionId": "EXE-20261227T213119750Z-7955946f",
+        "repository": "arca",
+        "branch": "claude/pin-actions",
+        "commit": "7a7b0667309a7fd01ec12e9dc55452e97a74f49e",
+        "remote": {
+          "name": "origin",
+          "url": "https://github.com/kemiller2002/arca"
+        },
+        "remoteBranch": "claude/pin-actions",
+        "remoteCommit": "7a7b0667309a7fd01ec12e9dc55452e97a74f49e",
+        "summary": "Pin workflow actions to commits: applied and pushed",
+        "nextAction": "Complete",
+        "verification": {
+          "status": "verified",
+          "mechanism": "git-remote-observation"
+        }
+      },
+      "completedAt": "2026-12-27T21:31:24.000Z"
     }
   ]
 }
