@@ -48,4 +48,4 @@
 | WI-0043 | Upgrade to echelon-current 1.42.0 (Praxis 3.25.0, Ordo 1.20.0, Limen npm 0.9.1) | complete |  | medium |
 | WI-0044 | Release Arca 0.7.1 built against Aegis 2.0.2 (patch: dependency move only, public API unchanged) | complete |  | medium |
 | WI-0045 | Upgrade to echelon-current 1.43.0 (Praxis 3.25.0 -> 3.26.0) | complete |  | medium |
-| WI-0046 | Pin workflow actions to commits | ready |  | medium |
+| WI-0046 | Pin workflow actions to commits | complete |  | medium |
