@@ -4,7 +4,7 @@
   "repository": "arca",
   "actor": "ros-bootstrap",
   "startedAt": "2026-10-08T07:50:21.907Z",
-  "updatedAt": "2026-12-27T21:38:19.000Z",
+  "updatedAt": "2026-12-27T21:38:22.000Z",
   "baselineDirtyPaths": [],
   "workItems": [
     {
@@ -2028,13 +2028,43 @@
     {
       "id": "WI-0047",
       "type": "task",
-      "state": "active",
-      "semanticState": "active",
-      "evidence": [],
-      "updatedAt": "2026-12-27T21:38:19.000Z",
+      "state": "complete",
+      "semanticState": "complete",
+      "evidence": [
+        {
+          "type": "implementation",
+          "path": "tests/Arca.Tests/SyncScheduleTests.fs"
+        },
+        {
+          "type": "tests",
+          "path": "tests/Arca.Tests/SyncScheduleTests.fs"
+        }
+      ],
+      "updatedAt": "2026-12-27T21:38:22.000Z",
       "telemetryExecutionIds": [
         "EXE-20261227T213819492Z-60909e4f"
-      ]
+      ],
+      "latestCheckpoint": {
+        "id": "a5fd9b8419d767b137351239",
+        "recordedAt": "2026-12-27T21:38:21.000Z",
+        "executionId": "EXE-20261227T213819492Z-60909e4f",
+        "repository": "arca",
+        "branch": "claude/sync-schedule-tests",
+        "commit": "ebfcf68199d3d62d19b68dc17748dd64b4f659b7",
+        "remote": {
+          "name": "origin",
+          "url": "https://github.com/kemiller2002/arca"
+        },
+        "remoteBranch": "claude/sync-schedule-tests",
+        "remoteCommit": "ebfcf68199d3d62d19b68dc17748dd64b4f659b7",
+        "summary": "Test sync-schedule rules that no test checked: applied and pushed",
+        "nextAction": "Complete",
+        "verification": {
+          "status": "verified",
+          "mechanism": "git-remote-observation"
+        }
+      },
+      "completedAt": "2026-12-27T21:38:22.000Z"
     }
   ]
 }
