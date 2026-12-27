@@ -461,3 +461,116 @@ let ``an edit never retries what awaits the application; Resolved allows one att
     let edited = SyncSchedule.apply t0 0.0 SyncEvent.Changed awaiting
     Assert.Equal(SyncDirective.AwaitApplication, edited.Directive)
     Assert.Equal(SyncDirective.AttemptNow, (SyncSchedule.apply t0 0.0 SyncEvent.Resolved edited).Directive)
+
+// ---------------------------------------------------------------------------
+// The numbers and the states, against the requirement rather than against the
+// module's own `ceiling` (ARCA-OFF-010). The properties above compare one
+// function of this module with another, so a wrong exponent passes them.
+
+let private seconds (value: float) = TimeSpan.FromSeconds value
+
+[<Fact>]
+let ``the standard policy waits 2 s, doubles, and stops at 5 min`` () =
+    let standard = RetryPolicy.standard
+    let expected = [ 2.0; 4.0; 8.0; 16.0; 32.0; 64.0; 128.0; 256.0; 300.0; 300.0 ] |> List.map seconds
+    Assert.Equal<TimeSpan list>(expected, [ 1..10 ] |> List.map (RetryPolicy.ceiling standard))
+    Assert.Equal(seconds 60.0, standard.OfflineProbe)
+
+[<Fact>]
+let ``entropy takes up to half of a delay, and a host's bad entropy never removes the wait`` () =
+    let delay = RetryPolicy.delay RetryPolicy.standard 3
+    Assert.Equal<TimeSpan list>([ 8.0; 7.0; 6.0; 5.0 ] |> List.map seconds, [ 0.0; 0.25; 0.5; 0.75 ] |> List.map delay)
+    // Out of [0, 1): clamped. Not a number: the whole wait.
+    Assert.Equal<TimeSpan list>([ 8.0; 4.0; 8.0 ] |> List.map seconds, [ -3.0; 7.0; nan ] |> List.map delay)
+
+[<Fact>]
+let ``each bound of a retry policy is accepted at its edge and refused beyond it`` () =
+    let standard = RetryPolicy.standard
+    let valid policy = RetryPolicy.validate policy |> Result.isOk
+    Assert.True(valid { standard with MaxDelay = standard.BaseDelay })
+    Assert.True(valid { standard with Multiplier = 1.0 })
+    Assert.True(valid { standard with Jitter = 0.0 })
+    Assert.Equal(Error RetryPolicyError.MultiplierBelowOne, RetryPolicy.validate { standard with Multiplier = nan })
+    Assert.Equal(Error RetryPolicyError.JitterOutOfRange, RetryPolicy.validate { standard with Jitter = nan })
+    Assert.Equal(Error RetryPolicyError.JitterOutOfRange, RetryPolicy.validate { standard with Jitter = -0.1 })
+
+let private finish (attempt: SyncAttempt) (schedule: SyncSchedule) =
+    schedule |> SyncSchedule.apply t0 0.0 SyncEvent.Started |> SyncSchedule.apply t0 0.0 (SyncEvent.Finished attempt)
+
+let private transient = SyncAttempt.Deferred(Deferral.Transient, "503")
+
+[<Fact>]
+let ``consecutive failures count one each, and the wait starts again from the base after the queue rests`` () =
+    let once = schedule Connectivity.Online |> finish transient
+    let twice = once |> finish transient
+    Assert.Equal((1, SyncDirective.AttemptAt(t0 + seconds 2.0)), (once.Failures, once.Directive))
+    Assert.Equal((2, SyncDirective.AttemptAt(t0 + seconds 4.0)), (twice.Failures, twice.Directive))
+
+    let pendingEntry = (queueOf [ "a" ]).Entries.Head
+
+    let restarted =
+        [ finish SyncAttempt.Idle
+          finish (SyncAttempt.Deferred(Deferral.AwaitingCredential, "revoked")) >> SyncSchedule.apply t0 0.0 SyncEvent.Resolved
+          finish (SyncAttempt.Deferred(Deferral.Offline, "down")) >> SyncSchedule.apply t0 0.0 (SyncEvent.ConnectivityChanged Connectivity.Offline) >> SyncSchedule.apply t0 0.0 (SyncEvent.ConnectivityChanged Connectivity.Online)
+          SyncSchedule.apply t0 0.0 SyncEvent.Started >> SyncSchedule.apply t0 0.0 SyncEvent.Changed >> SyncSchedule.apply t0 0.0 (SyncEvent.Finished SyncAttempt.Idle)
+          finish (SyncAttempt.Progressed synchronized.Entries.Head)
+          finish (SyncAttempt.Blocked pendingEntry) >> SyncSchedule.apply t0 0.0 SyncEvent.Resolved ]
+
+    // A blocked queue is not a failing one, even before anyone resolves it.
+    Assert.Equal(0, (twice |> finish (SyncAttempt.Blocked pendingEntry)).Failures)
+    Assert.Equal(0, (twice |> finish (SyncAttempt.Progressed synchronized.Entries.Head)).Failures)
+    // An entry that advanced without a receipt is one failure more, not progress.
+    Assert.Equal(3, (twice |> finish (SyncAttempt.Progressed pendingEntry)).Failures)
+
+    for restart in restarted do
+        let after = twice |> restart |> finish transient
+        Assert.Equal((1, SyncDirective.AttemptAt(t0 + seconds 2.0)), (after.Failures, after.Directive))
+
+[<Fact>]
+let ``a rate limit that names no time backs off like any other failure`` () =
+    let limited = schedule Connectivity.Online |> finish (SyncAttempt.Deferred(Deferral.RateLimited(None, None), "429"))
+    Assert.Equal(SyncDirective.AttemptAt(t0 + seconds 2.0), limited.Directive)
+
+[<Fact>]
+let ``an attempt is due at its time, not a moment after`` () =
+    let waiting = schedule Connectivity.Online |> finish transient
+    Assert.False(SyncSchedule.isDue (t0 + seconds 1.999) waiting)
+    Assert.True(SyncSchedule.isDue (t0 + seconds 2.0) waiting)
+
+[<Fact>]
+let ``what the application resolves during an attempt is attempted next`` () =
+    let finished =
+        schedule Connectivity.Online
+        |> SyncSchedule.apply t0 0.0 SyncEvent.Started
+        |> SyncSchedule.apply t0 0.0 SyncEvent.Resolved
+        |> SyncSchedule.apply t0 0.0 (SyncEvent.Finished SyncAttempt.Idle)
+
+    Assert.Equal(SyncDirective.AttemptNow, finished.Directive)
+
+[<Fact>]
+let ``a conflict and an unknown outcome are each shown as themselves`` () =
+    let online = schedule Connectivity.Online
+    let inFlight = queueOf [ "a" ] |> OfflineQueue.markInFlight 1L (ChangeToken "t") |> ok
+    let answered failure = inFlight |> OfflineQueue.recordResult 1L (Error failure) |> ok
+    let conflicted = answered (StorageFailure.Conflicted [ { Path = RelativePath.parse "investigations/a.json" |> ok; Expected = None; Actual = None } ])
+    let unknown = OfflineQueue.recover inFlight
+    Assert.Equal(SaveState.Conflict [ "investigations/a.json" ], SaveState.ofQueue online conflicted)
+    Assert.Equal(SaveState.Sending, SaveState.ofQueue online inFlight)
+    Assert.Equal(SaveState.CheckingOutcome, SaveState.ofQueue online unknown)
+    Assert.Equal(SaveState.CheckingOutcome, SaveState.ofQueue (SyncSchedule.apply t0 0.0 SyncEvent.Started online) unknown)
+
+[<Fact>]
+let ``each save state keeps its stable name`` () =
+    let expected =
+        [ SaveState.Confirmed, "confirmed"
+          SaveState.SavedOnDevice, "saved-on-device"
+          SaveState.Sending, "sending"
+          SaveState.CheckingOutcome, "checking-outcome"
+          SaveState.WaitingForConnection, "waiting-for-connection"
+          SaveState.RetryScheduled t0, "retry-scheduled"
+          SaveState.Conflict [], "conflict"
+          SaveState.NeedsCredential, "needs-credential"
+          SaveState.FailedPermanently "refused", "failed-permanently" ]
+
+    for state, name in expected do
+        Assert.Equal(name, SaveState.name state)
