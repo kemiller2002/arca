@@ -61,7 +61,7 @@ jobs:
       version: ${{ steps.read.outputs.version }}
       publishable: ${{ steps.read.outputs.publishable }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: read
         shell: bash
         run: |
@@ -87,8 +87,8 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "10.0.x"
       - name: Build
@@ -149,7 +149,7 @@ jobs:
           print(json.dumps(manifest, indent=2))
           PY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arca-release-${{ needs.version.outputs.version }}
           path: dist/release
@@ -169,7 +169,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       NUGET_USER: ${{ vars.NUGET_USER }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: arca-release-${{ needs.version.outputs.version }}
           path: dist/release
@@ -232,7 +232,7 @@ jobs:
 
       # Dormant until the repository variable NUGET_USER exists: then the same
       # bytes go to nuget.org through Trusted Publishing (OIDC, no stored key).
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         if: steps.release.outputs.nuget == 'true'
         with:
           dotnet-version: "10.0.x"
@@ -240,7 +240,7 @@ jobs:
       - name: NuGet login (OIDC -> short-lived API key)
         if: steps.release.outputs.nuget == 'true'
         id: login
-        uses: NuGet/login@v1
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
         with:
           user: ${{ vars.NUGET_USER }}
 
