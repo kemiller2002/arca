@@ -137,6 +137,10 @@ module RelativePath =
         else
             Ok(RelativePath segments)
 
+    /// The path of `name` directly under `parent`.
+    let internal child (RelativePath parent) (name: string) =
+        Segment.create name |> Result.bind (fun segment -> ofSegments (parent @ [ segment ]))
+
     /// The path's segments.
     let segments (RelativePath segments) = segments
 

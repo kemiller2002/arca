@@ -85,3 +85,9 @@ let ``equal numbers in different notations encode identically`` () =
 [<Property>]
 let ``canonical bytes are valid UTF-8 of the canonical text`` () =
     Prop.forAll Generators.jsonArb (fun value -> Encoding.UTF8.GetString(Json.canonicalBytes value) = Json.canonicalText value)
+
+[<Fact>]
+let ``text holding a lone surrogate is a typed error, escaped or not (ARCA-REC-001)`` () =
+    let half = "\U0001F600".Substring(0, 1)
+    Assert.Equal(Error JsonError.InvalidString, Json.parse "\"\\ud83d\"")
+    Assert.Equal(Error JsonError.InvalidString, Json.parse $"\"{half}\"")

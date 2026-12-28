@@ -120,6 +120,53 @@ let ``credential shapes are recognized`` (text: string) = Assert.True(Secrets.lo
 [<InlineData("token count 42")>]
 let ``ordinary text is not mistaken for a credential`` (text: string) = Assert.False(Secrets.looksLikeCredential text)
 
+[<Theory>]
+[<InlineData("Bearer abcdefghijklmnopqrstuvwxyz")>]
+[<InlineData("Authorization: Bearer abcdefghijklmnopqrst")>]
+[<InlineData("{\"Authorization\": \"token abcdefghijklmnopqrst\"}")>]
+[<InlineData("bearer abcdefghiJklmnopqrst")>]
+[<InlineData("Token 0123456789abcdef0123456789abcdef01234567")>]
+[<InlineData("Basic dXNlcjpwYXNzd29yZA==")>]
+[<InlineData("token abcdefgh_ijklmnopqrst")>]
+let ``authorization values are recognized, whatever their letters`` (text: string) = Assert.True(Secrets.looksLikeCredential text)
+
+[<Theory>]
+[<InlineData("Basic responsibilities of the role")>]
+[<InlineData("Basic Responsibilities.")>]
+[<InlineData("Token acknowledgements")>]
+[<InlineData("Bearer responsibilities")>]
+[<InlineData("Basic health-and-safety-training")>]
+let ``ordinary words after basic, token or bearer are not a credential`` (text: string) = Assert.False(Secrets.looksLikeCredential text)
+
+[<Fact>]
+let ``credentials are refused as the actor, correlation id and idempotency key (ARCA-AUTH-002, ARCA-COMMIT-004)`` () =
+    let token = "ghp_" + String.replicate 36 "a"
+    let refused metadata = Operation.create chronaSpace metadata [ create "records/a.json" "{}" ] |> Result.map ignore
+
+    Assert.Equal(
+        Error(OperationError.CredentialInContent "actor"),
+        refused { metadata with Actor = { metadata.Actor with Id = ActorId.create token |> ok } }
+    )
+
+    Assert.Equal(
+        Error(OperationError.CredentialInContent "correlationId"),
+        refused { metadata with CorrelationId = CorrelationId.create token |> ok }
+    )
+
+    Assert.Equal(
+        Error(OperationError.CredentialInContent "idempotencyKey"),
+        refused { metadata with IdempotencyKey = IdempotencyKey.create token |> ok }
+    )
+
+[<Fact>]
+let ``half an emoji is refused in content and metadata; a whole one is not (ARCA-OFF-002)`` () =
+    let cut = "Lunch \U0001F600".Substring(0, 7)
+    let created metadata content = Operation.create chronaSpace metadata [ create "records/a.json" content ] |> Result.map ignore
+    Assert.Equal(Error(OperationError.InvalidText "records/a.json"), created metadata cut)
+    Assert.Equal(Error(OperationError.InvalidText "summary"), created { metadata with Summary = cut } "{}")
+    Assert.Equal(Error(OperationError.InvalidText "executionId"), created { metadata with ExecutionId = Some(cut.Substring 6) } "{}")
+    Assert.Equal(Ok(), created { metadata with Summary = "Lunch \U0001F600" } "\U0001F600")
+
 [<Fact>]
 let ``the commit message is deterministic, namespace-prefixed and carries the trailers (ARCA-COMMIT-002)`` () =
     let operation = Operation.create chronaSpace metadata [ create "records/a.json" "{}" ] |> ok

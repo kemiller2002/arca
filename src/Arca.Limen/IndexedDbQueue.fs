@@ -178,6 +178,15 @@ module IndexedDbQueue =
     let private transactFailure operation failure =
         AdapterFailure.ofTransact operation Database Records failure
 
+    /// What `decode` answers, or None when the stored text holds a lone
+    /// surrogate, which the codec throws on.
+    let private readable (decode: unit -> 'a) =
+        try
+            Some(decode ())
+        with
+        | :? ArgumentException
+        | :? InvalidOperationException -> None
+
     /// Reads a namespace's record.
     let read (execute: StoreExecutor) (connection: Connection) (key: string) =
         async {
@@ -187,9 +196,10 @@ module IndexedDbQueue =
                 match! Store.transact execute connection transaction with
                 | Error failure -> return Error(transactFailure "read" failure)
                 | Ok [ result ] ->
-                    match Read.value codec Database Records (Key.Text key) result with
-                    | Ok record -> return Ok record
-                    | Error error -> return Error(AdapterFailure.create "read" Database (Some Records) FailureClass.Undecodable "record" error.Detail)
+                    match readable (fun () -> Read.value codec Database Records (Key.Text key) result) with
+                    | Some(Ok record) -> return Ok record
+                    | None -> return Error(AdapterFailure.create "read" Database (Some Records) FailureClass.Undecodable "record" "the record holds a lone surrogate")
+                    | Some(Error error) -> return Error(AdapterFailure.create "read" Database (Some Records) FailureClass.Undecodable "record" error.Detail)
                 | Ok _ -> return Error(AdapterFailure.create "read" Database (Some Records) FailureClass.Unavailable "unexpected" "not one result")
         }
 
@@ -203,7 +213,7 @@ module IndexedDbQueue =
                 match! Store.transact execute connection transaction with
                 | Ok _ -> return Ok()
                 | Error(TransactFailure.Aborted(AbortCause.Conflict, _, current) as failure) ->
-                    let stored = current |> Option.bind (fun raw -> Codec.decode codec raw |> Result.toOption)
+                    let stored = current |> Option.bind (fun raw -> readable (fun () -> Codec.decode codec raw) |> Option.bind Result.toOption)
                     return Error(transactFailure operation failure, stored)
                 | Error failure -> return Error(transactFailure operation failure, None)
         }

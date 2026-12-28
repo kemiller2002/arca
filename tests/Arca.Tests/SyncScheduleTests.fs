@@ -574,3 +574,20 @@ let ``each save state keeps its stable name`` () =
 
     for state, name in expected do
         Assert.Equal(name, SaveState.name state)
+
+[<Fact>]
+let ``an outcome nobody can tell awaits the person, and is not shown as still being checked`` () =
+    let entry =
+        queueOf [ "a" ]
+        |> OfflineQueue.markInFlight 1L (ChangeToken "t")
+        |> Result.map OfflineQueue.recover
+        |> function
+            | Ok queue -> queue
+            | Error error -> failwith $"{error}"
+
+    let blocked = schedule Connectivity.Online |> finish (SyncAttempt.Blocked entry.Entries.Head)
+    Assert.Equal(SyncDirective.AwaitApplication, blocked.Directive)
+
+    match SaveState.ofQueue blocked entry with
+    | SaveState.FailedPermanently _ -> ()
+    | other -> failwith $"expected FailedPermanently, got {other}"

@@ -219,6 +219,9 @@ type OperationError =
     | CredentialInContent of field: string
     /// A metadata value is not a single-line identifier.
     | InvalidMetadata of field: string
+    /// A text holds a lone surrogate (half an emoji, from text cut at a fixed
+    /// length). It has no UTF-8 encoding, so it could not be read back.
+    | InvalidText of field: string
 
 /// Construction and validation of operations.
 [<RequireQualifiedAccess>]
@@ -233,20 +236,36 @@ module Operation =
         && text.Length <= 200
         && text |> Seq.forall (fun c -> not (Char.IsControl c) && not (Char.IsWhiteSpace c))
 
+    /// Why text can be neither committed nor queued, if it cannot.
+    let private refusedText (field: string) (text: string) =
+        if Secrets.looksLikeCredential text then Some(OperationError.CredentialInContent field)
+        elif Json.hasLoneSurrogate text then Some(OperationError.InvalidText field)
+        else None
+
     let private checkMetadata (metadata: OperationMetadata) =
         let summary = metadata.Summary
 
         if String.IsNullOrWhiteSpace summary || summary.Length > MaxSummaryLength || summary |> Seq.exists Char.IsControl || summary <> summary.Trim() then
             Error(OperationError.InvalidSummary summary)
-        elif Secrets.looksLikeCredential summary then
-            Error(OperationError.CredentialInContent "summary")
         else
-            [ "providerIdentity", metadata.ProviderIdentity; "executionId", metadata.ExecutionId ]
-            |> List.tryPick (fun (field, value) ->
-                match value with
-                | Some text when not (singleLineIdentifier text) -> Some(OperationError.InvalidMetadata field)
-                | Some text when Secrets.looksLikeCredential text -> Some(OperationError.CredentialInContent field)
-                | _ -> None)
+            let supplied =
+                [ "providerIdentity", metadata.ProviderIdentity; "executionId", metadata.ExecutionId ]
+                |> List.choose (fun (field, value) -> value |> Option.map (fun text -> field, text))
+
+            let malformed =
+                supplied
+                |> List.tryPick (fun (field, text) -> if singleLineIdentifier text then None else Some(OperationError.InvalidMetadata field))
+
+            let refused () =
+                [ "summary", summary
+                  "actor", ActorId.value metadata.Actor.Id
+                  "correlationId", CorrelationId.value metadata.CorrelationId
+                  "idempotencyKey", IdempotencyKey.value metadata.IdempotencyKey ]
+                @ supplied
+                |> List.tryPick (fun (field, text) -> refusedText field text)
+
+            malformed
+            |> Option.orElseWith refused
             |> function
                 | Some error -> Error error
                 | None -> Ok()
@@ -265,10 +284,7 @@ module Operation =
                 if RelativePath.segments path |> List.isEmpty then
                     Some(OperationError.InvalidPath(LocationError.NamespaceRootWrite ""))
                 else
-                    match Change.content change with
-                    | Some content when Secrets.looksLikeCredential content ->
-                        Some(OperationError.CredentialInContent(RelativePath.render path))
-                    | _ -> None)
+                    Change.content change |> Option.bind (refusedText (RelativePath.render path)))
             |> function
                 | Some error -> Error error
                 | None -> Ok()

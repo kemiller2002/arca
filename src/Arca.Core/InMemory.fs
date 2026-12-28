@@ -175,7 +175,7 @@ module InMemory =
                 let start = key ns.Location (RelativePath.render full)
                 let start = if RelativePath.segments full |> List.isEmpty then start else start + "/"
 
-                let entries =
+                let found =
                     next.Objects
                     |> Map.toList
                     |> List.filter (fun (objectKey, _) -> objectKey.StartsWith(start, StringComparison.Ordinal))
@@ -186,22 +186,22 @@ module InMemory =
                         | -1 -> rest, Some stored
                         | slash -> rest.Substring(0, slash), None)
                     |> List.distinctBy fst
-                    |> List.choose (fun (name, stored) ->
-                        Segment.create name
-                        |> Result.bind (fun segment -> RelativePath.ofSegments (RelativePath.segments prefix @ [ segment ]))
-                        |> Result.toOption
-                        |> Option.map (fun path ->
-                            match stored with
-                            | Some file ->
-                                { Path = path
-                                  Revision = file.Revision
-                                  SizeBytes = size file.Content
-                                  IsFolder = false }
-                            | None ->
-                                { Path = path
-                                  Revision = Revision("folder:" + RelativePath.render path)
-                                  SizeBytes = 0L
-                                  IsFolder = true }))
+
+                let entry (name: string, stored: StoredObject option) =
+                    match RelativePath.child prefix name, stored with
+                    | Error _, _ -> Choice2Of2 name
+                    | Ok path, Some file ->
+                        Choice1Of2
+                            { Path = path
+                              Revision = file.Revision
+                              SizeBytes = size file.Content
+                              IsFolder = false }
+                    | Ok path, None ->
+                        Choice1Of2
+                            { Path = path
+                              Revision = Revision("folder:" + RelativePath.render path)
+                              SizeBytes = 0L
+                              IsFolder = true }
 
                 let limit =
                     next.Standing
@@ -209,9 +209,15 @@ module InMemory =
                         | InMemoryFault.ListingLimit entries -> Some entries
                         | _ -> None)
 
-                match limit with
-                | Some most when entries.Length > most -> Ok { Entries = List.truncate most entries; Complete = false }, next
-                | _ -> Ok { Entries = entries; Complete = true }, next
+                // Cut before names are judged: a name Arca cannot address counts too.
+                let returned = limit |> Option.map (fun most -> List.truncate most found) |> Option.defaultValue found
+                let entries, skipped = returned |> List.map entry |> Listing.partition
+
+                Ok
+                    { Entries = entries
+                      Complete = (returned.Length = found.Length)
+                      Skipped = skipped },
+                next
 
     let private apply (operation: Operation) (state: InMemoryState) =
         let ns = operation.Namespace
@@ -335,14 +341,14 @@ module InMemory =
                                 Ok(CommitReceipt.mint operation.Metadata.IdempotencyKey token revisions), committed
 
     /// Settles an unknown outcome: the operation landed when a commit since
-    /// its base carries its idempotency key.
-    let reconcile (_: Namespace) (pending: PendingReconciliation) (state: InMemoryState) =
+    /// its base carries its idempotency key, in its namespace.
+    let reconcile (ns: Namespace) (pending: PendingReconciliation) (state: InMemoryState) =
         match gate state with
         | Error failure, next -> Error failure, next
         | Ok(), next ->
             let sinceBase = next.History |> List.takeWhile (fun commit -> commit.Token <> pending.Base)
 
-            match sinceBase |> List.tryFind (fun commit -> Commit.carriesKey pending.IdempotencyKey commit.Message) with
+            match sinceBase |> List.tryFind (fun commit -> Commit.carriesOperation ns pending.IdempotencyKey commit.Message) with
             | Some landed ->
                 Ok(ReconcileOutcome.Landed(CommitReceipt.mint pending.IdempotencyKey landed.Token pending.Revisions)), next
             | None -> Ok ReconcileOutcome.NotLanded, next

@@ -530,3 +530,134 @@ let ``a pin that is not a commit SHA is refused before anything is sent`` () =
     | other -> failwith $"expected NOT_A_COMMIT, got {other}"
 
     Assert.Equal(before, server.Requests.Length)
+
+/// A pending reconciliation from `baseCommit`, without a candidate.
+let private pendingFrom baseCommit key =
+    { IdempotencyKey = IdempotencyKey.create key |> ok
+      Base = ChangeToken baseCommit
+      Candidate = None
+      Revisions = Map.empty }
+
+let private othersCommit (server: Server) count =
+    for n in 1..count do
+        server.CommitDirectly("main", [ "apps/summa/n.json", Some(string n) ], $"other {n}") |> ignore
+
+[<Theory>]
+[<InlineData(99)>]
+[<InlineData(100)>]
+[<InlineData(250)>]
+let ``reconciliation pages back to the base commit, however many others landed since (ARCA-OUT-002)`` (others: int) =
+    let server = Server("acme", "data")
+    let baseCommit = server.Head "main"
+    othersCommit server others
+    let lost, _, _ = runOp server (session ()) (GitHubStorage.reconcile chrona (pendingFrom baseCommit "op-lost-0001"))
+    Assert.Equal(Ok ReconcileOutcome.NotLanded, lost)
+
+    let landing = Server("acme", "data")
+    let baseCommit = landing.Head "main"
+    let landed, _, _ = runOp landing (session ()) (GitHubStorage.commit (operation "op-landed-01" [ Change.Create(path "records/a.json", "{}") ]))
+    othersCommit landing others
+
+    match runOp landing (session ()) (GitHubStorage.reconcile chrona (pendingFrom baseCommit "op-landed-01")) with
+    | Ok(ReconcileOutcome.Landed receipt), _, _ -> Assert.Equal((landed |> ok).ChangeToken, receipt.ChangeToken)
+    | other -> failwith $"expected Landed, got {other}"
+
+[<Fact>]
+let ``reconciliation stops at its cap, or where history ends, and says still unknown (ARCA-OUT-001)`` () =
+    let historyRequests (server: Server) =
+        server.Requests |> List.filter (request HttpMethod.Get "/commits?") |> List.length
+
+    let busy = Server("acme", "data")
+    let pending = pendingFrom (busy.Head "main") "op-lost-0001"
+    othersCommit busy GitHubStorage.MaxReconciledCommits
+    let capped, _, _ = runOp busy (session ()) (GitHubStorage.reconcile chrona pending)
+    Assert.Equal(Ok(ReconcileOutcome.StillUnknown pending), capped)
+    Assert.Equal(GitHubStorage.MaxReconciledCommits / 100, historyRequests busy)
+
+    // A rewritten history never reaches the base: it ends first.
+    let rewritten = Server("acme", "data")
+    othersCommit rewritten 120
+    let gone = pendingFrom (String('0', 40)) "op-lost-0001"
+    let ended, _, _ = runOp rewritten (session ()) (GitHubStorage.reconcile chrona gone)
+    Assert.Equal(Ok(ReconcileOutcome.StillUnknown gone), ended)
+    Assert.Equal(2, historyRequests rewritten)
+
+[<Fact>]
+let ``a commit with an equal key in another namespace is not this operation (ARCA-OUT-002)`` () =
+    let namespaceOf application dataset =
+        let binding =
+            { Application = AppId.create application |> ok
+              Environment = { Kind = EnvironmentKind.Production; Name = "production" }
+              Location = location }
+
+        match dataset with
+        | None -> Namespace.ofApplication binding |> ok
+        | Some id -> Namespace.ofDataset binding (DatasetId.create id |> ok) None |> ok
+
+    let mine = namespaceOf "chrona" (Some "org-1")
+
+    for other in [ namespaceOf "summa" (Some "org-1"); namespaceOf "chrona" (Some "org-2"); chrona ] do
+        let server = Server("acme", "data")
+        let pending = pendingFrom (server.Head "main") "op-shared-01"
+        let write = Operation.create other (metadata "op-shared-01") [ Change.Create(path "records/a.json", "{}") ] |> ok
+        runOp server (session ()) (GitHubStorage.commit write) |> fun (result, _, _) -> ok result |> ignore
+        let result, _, _ = runOp server (session ()) (GitHubStorage.reconcile mine pending)
+        Assert.Equal(Ok ReconcileOutcome.NotLanded, result)
+
+        match runOp server (session ()) (GitHubStorage.reconcile other pending) with
+        | Ok(ReconcileOutcome.Landed _), _, _ -> ()
+        | unexpected -> failwith $"expected Landed, got {unexpected}"
+
+[<Fact>]
+let ``a listing at GitHub's limit is partial even when some names are not Arca's (ARCA-API-004)`` () =
+    let server = Server("acme", "data")
+
+    server.CommitDirectly(
+        "main",
+        [ "apps/chrona/records/.gitkeep", Some ""
+          "apps/chrona/records/a.json", Some "{}"
+          "apps/chrona/records/b.json", Some "{}" ],
+        "seed"
+    )
+    |> ignore
+
+    server.ListingLimit <- Some 2
+    let limited = Session.create { GitHubConfig.create location with ListingLimit = 2 }
+    let listing, _, _ = runOp server limited (GitHubStorage.list chrona (path "records"))
+    let listing = listing |> ok
+    Assert.False(listing.Complete)
+    Assert.Equal<string list>([ ".gitkeep" ], listing.Skipped)
+
+[<Fact>]
+let ``a namespace missing from a cut-off listing is not taken for empty, whatever the names (ARCA-CON-005)`` () =
+    let server = Server("acme", "data")
+    server.CommitDirectly("main", [ "apps/.gitkeep", Some ""; "apps/billing/a.json", Some "{}"; "apps/chrona/a.json", Some "{}" ], "seed") |> ignore
+    server.ListingLimit <- Some 2
+    let limited = Session.create { GitHubConfig.create location with ListingLimit = 2 }
+
+    match runOp server limited (GitHubStorage.namespaceState chrona) with
+    | Error(StorageFailure.ProviderFailed("ARCA.GITHUB.PARTIAL_LISTING", _, _)), _, _ -> ()
+    | other -> failwith $"expected a partial listing, got {other}"
+
+[<Theory>]
+[<InlineData("/user", true)>]
+[<InlineData("/git/trees", false)>]
+[<InlineData("/git/refs/heads/main", false)>]
+let ``a secondary limit reports its own wait, not the unspent window's reset time (ARCA-API-003)`` (fragment: string, isGet: bool) =
+    let server = Server("acme", "data")
+    let limited = Answer(403, [ "retry-after", "120"; "x-ratelimit-remaining", "4200"; "x-ratelimit-reset", "1791460000" ], "{}")
+    let method = if isGet then HttpMethod.Get elif fragment = "/git/trees" then HttpMethod.Post else HttpMethod.Patch
+    server.Inject(request method fragment, limited)
+    let result, _, _ = runOp server (session ()) (GitHubStorage.commit (operation "op-limited-02" [ Change.Create(path "records/a.json", "{}") ]))
+    Assert.Equal(Error(StorageFailure.RateLimited(Some(TimeSpan.FromSeconds 120.), None)), result)
+
+[<Theory>]
+[<InlineData("/user", true)>]
+[<InlineData("/repos/acme/data/rules/branches/main", true)>]
+[<InlineData("/git/refs/heads/main", false)>]
+let ``GitHub's reset time survives a rate limit at the identity check and at the ref update (ARCA-API-003)`` (fragment: string, isGet: bool) =
+    let server = Server("acme", "data")
+    let limited = Answer(403, [ "x-ratelimit-remaining", "0"; "x-ratelimit-reset", "1791460000" ], "{}")
+    server.Inject(request (if isGet then HttpMethod.Get else HttpMethod.Patch) fragment, limited)
+    let result, _, _ = runOp server (session ()) (GitHubStorage.commit (operation "op-limited-01" [ Change.Create(path "records/a.json", "{}") ]))
+    Assert.Equal(Error(StorageFailure.RateLimited(None, Some 1791460000L)), result)

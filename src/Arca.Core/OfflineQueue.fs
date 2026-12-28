@@ -212,11 +212,24 @@ type QueueError =
     | NotApplicable of sequence: int64
     /// The stored queue is not one this Arca reads.
     | Corrupt of reason: string
-    /// The operation stored in an entry no longer validates.
+    /// The operation or reason given is not one the queue can hold or save, or
+    /// the operation stored in an entry no longer validates.
     | InvalidOperation of reason: string
     /// The receipt confirms another operation: its idempotency key is not
     /// the entry's (ARCA-OFF-009). Nothing is recorded.
     | ReceiptMismatch of sequence: int64
+
+/// What a person decides about an entry whose outcome the provider cannot
+/// tell (`ReconcileOutcome.StillUnknown`).
+[<RequireQualifiedAccess>]
+type UnknownDecision =
+    /// Send it again. Every change is still conditioned on the revision it
+    /// expected, so if the entry did land the resend is a conflict, not a
+    /// second write, unless the record has since returned to that revision's
+    /// state (a created record that was deleted is created again).
+    | SendAgain
+    /// Give it up. It may have landed, so check the records it names first.
+    | GiveUp of reason: string
 
 /// What the application can observe about synchronization (ARCA-OFF-003).
 type SyncStatus =
@@ -328,6 +341,27 @@ module OfflineQueue =
                         | None -> withChangeToken)
                 | _ -> Error(QueueError.InvalidOperation "the queued metadata no longer validates")
 
+    /// Refuses text that `encode` would refuse or that could not be read back,
+    /// so that one entry never blocks saving the others (ARCA-OFF-002).
+    let private saveable (what: string) (texts: string list) =
+        if texts |> List.exists Secrets.looksLikeCredential then
+            Error(QueueError.InvalidOperation $"{what} holds something that looks like a credential")
+        elif texts |> List.exists Json.hasLoneSurrogate then
+            Error(QueueError.InvalidOperation $"{what} holds a lone surrogate, which has no UTF-8 encoding")
+        else
+            Ok()
+
+    /// Checks what an entry records beyond the content and metadata
+    /// `Operation.create` already checked: paths, revisions and conditions.
+    let private saveableOperation (operation: QueuedOperation) =
+        operation.Changes
+        |> List.collect (function
+            | QueuedChange.Create(path, _) -> [ path ]
+            | QueuedChange.Update(path, _, expected)
+            | QueuedChange.Delete(path, expected) -> [ path; expected ])
+        |> List.append (List.choose id [ operation.ExpectedChangeToken; operation.ExpectedNamespaceToken ])
+        |> saveable "the operation"
+
     /// Queues an operation, when the application opted in (ARCA-OFF-005).
     let enqueue (at: DateTimeOffset) (operation: Operation) (queue: OfflineQueue) =
         match queue.Policy with
@@ -342,18 +376,19 @@ module OfflineQueue =
                   enqueuedAt = at
                   state = EntryState.pending }
 
-            Ok(
+            saveableOperation entry.Operation
+            |> Result.map (fun () ->
                 { queue with
                     nextSequence = queue.NextSequence + 1L
                     entries = queue.Entries @ [ entry ] },
-                entry.Sequence
-            )
+                entry.Sequence)
 
     /// Queues an operation made by `account`, so sign-out can match the
     /// account's entries by a stable id rather than a display name (LCP-070,
     /// ARCA-OFF-007).
     let enqueueFor (account: AccountId) (at: DateTimeOffset) (operation: Operation) (queue: OfflineQueue) =
-        enqueue at operation queue
+        saveable "the account id" [ AccountId.toWire account ]
+        |> Result.bind (fun () -> enqueue at operation queue)
         |> Result.map (fun (next: OfflineQueue, sequence) ->
             { next with
                 entries =
@@ -506,12 +541,19 @@ module OfflineQueue =
                 match entry.State with
                 | _ when operation.IsErasure -> Error(QueueError.InvalidOperation "an erasure is sent online, never queued")
                 | EntryState.Conflicted _
-                | EntryState.Refused _ -> Ok { replaceOperation operation entry with state = EntryState.pending }
+                | EntryState.Refused _ ->
+                    let revised = replaceOperation operation entry
+                    saveableOperation revised.Operation |> Result.map (fun () -> { revised with state = EntryState.pending })
                 | _ -> Error(QueueError.NotApplicable sequence))
             queue
 
+    let private giveUp (reason: string) (entry: QueueEntry) =
+        saveable "the reason" [ reason ] |> Result.map (fun () -> { entry with state = EntryState.abandoned reason })
+
     /// The application explicitly gives up an entry that needs attention.
-    /// It stays visible until pruned; nothing is dropped silently.
+    /// It stays visible until pruned; nothing is dropped silently. A reason
+    /// that could not be saved is InvalidOperation. An OutcomeUnknown entry may
+    /// have landed: it takes `settleUnknown`.
     let abandon (sequence: int64) (reason: string) (queue: OfflineQueue) =
         update
             sequence
@@ -519,7 +561,22 @@ module OfflineQueue =
                 match entry.State with
                 | EntryState.Conflicted _
                 | EntryState.Refused _
-                | EntryState.Pending -> Ok { entry with state = EntryState.abandoned reason }
+                | EntryState.Pending -> giveUp reason entry
+                | _ -> Error(QueueError.NotApplicable sequence))
+            queue
+
+    /// Settles an OutcomeUnknown entry by a person's explicit decision, for when
+    /// the provider cannot tell whether it landed: the entry is sent again, or
+    /// abandoned and kept until pruned. It never marks the entry synchronized;
+    /// only a provider does (ARCA-OFF-009). Never call it without asking:
+    /// while reconciliation can still answer, let it (ARCA-OUT-002).
+    let settleUnknown (sequence: int64) (decision: UnknownDecision) (queue: OfflineQueue) =
+        update
+            sequence
+            (fun entry ->
+                match entry.State, decision with
+                | EntryState.OutcomeUnknown _, UnknownDecision.SendAgain -> Ok { entry with state = EntryState.pending }
+                | EntryState.OutcomeUnknown _, UnknownDecision.GiveUp reason -> giveUp reason entry
                 | _ -> Error(QueueError.NotApplicable sequence))
             queue
 
@@ -833,7 +890,9 @@ type QueueStore =
 type SyncStep =
     /// Nothing waits to be sent.
     | Idle
-    /// The next entry needs the application (conflicted or refused).
+    /// The next entry needs the application: it conflicted or was refused, or
+    /// its outcome is unknown and the provider cannot tell
+    /// (`OfflineQueue.settleUnknown`).
     | Blocked of QueueEntry
     /// One entry advanced; call again.
     | Progressed of QueueEntry
@@ -912,6 +971,7 @@ module Deferral =
 [<RequireQualifiedAccess>]
 type SyncAttempt =
     | Idle
+    /// The next entry needs the application, as `SyncStep.Blocked`.
     | Blocked of QueueEntry
     | Progressed of QueueEntry
     | Deferred of deferral: Deferral * reason: string
@@ -968,7 +1028,8 @@ module OfflineSync =
                     | Some pending ->
                         match! provider.Reconcile operation.Namespace pending with
                         | Error failure -> return queue, SyncAttempt.Deferred(Deferral.ofFailure failure, "reconciliation did not complete")
-                        | Ok(ReconcileOutcome.StillUnknown _) -> return queue, transient "the outcome is still unknown"
+                        // Asking again finds the same: a person decides (settleUnknown).
+                        | Ok(ReconcileOutcome.StillUnknown _) -> return queue, SyncAttempt.Blocked entry
                         | Ok outcome ->
                             match OfflineQueue.recordReconciliation entry.Sequence outcome queue with
                             | Error _ -> return queue, transient "the reconciliation could not be recorded"

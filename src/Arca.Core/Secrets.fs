@@ -18,8 +18,13 @@ module Secrets =
           @"\bgh[pousr]_[A-Za-z0-9]{20,}"
           // GitHub fine-grained personal access tokens.
           @"\bgithub_pat_[A-Za-z0-9_]{20,}"
-          // An HTTP authorization value.
-          @"(?i)\b(bearer|token|basic)\s+[A-Za-z0-9._~+/=-]{16,}"
+          // An HTTP Authorization header or field, whatever its value holds.
+          @"(?i)\bauthorization\W{0,8}[:=]\W{0,8}(bearer|token|basic)\s+[A-Za-z0-9._~+/=-]{16,}"
+          // An HTTP authorization value on its own, unless what follows the
+          // scheme is plain words ("Basic responsibilities"): lower-case letters,
+          // perhaps capitalized, at most 23 in a row, joined by `-` or `/`. A
+          // digit, another symbol, inner upper case or a longer run is a token.
+          @"\b(?i:bearer|token|basic)\s+(?![A-Za-z][a-z]{0,22}(?:[-/]+[A-Za-z][a-z]{0,22})*\.*(?![A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/=-]{16,}"
           // A JSON Web Token (three base64url parts, the first a JSON header).
           @"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
           // A private key block.

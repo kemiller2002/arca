@@ -128,8 +128,16 @@ repository where Chrona's data needs its own permissions (DF-ARCA-2026-0002).
     rerun your domain validation, and decide.
   - `OutcomeUnknown` carries a `PendingReconciliation`. Call
     `GitHubStorage.reconcile` before trying again, and never resend blindly.
+    `StillUnknown` means GitHub cannot tell: history was rewritten, or more
+    than `GitHubStorage.MaxReconciledCommits` (2,000) commits landed since.
+    A person then decides whether to commit again.
   - `Refused`, `RateLimited` (with GitHub's evidence) and `ProviderFailed`
     (with an Aegis fault code) cover the rest.
+- **Refused text.** `Operation.create` refuses anything that looks like a
+  credential in the content, summary, provider identity, execution id, actor
+  id, correlation id or idempotency key (`CredentialInContent`). It also
+  refuses half an emoji, which text cut at a fixed length can leave
+  (`InvalidText`). Cut text at whole characters.
 - **Whole-state conditions.** Besides each change's expected revision, an
   operation can be held to a token. In a repository other applications
   share, use `Operation.requireNamespaceToken` with the token from
@@ -310,11 +318,39 @@ write offline uses `ReadOnlyWhenOffline` and gets a read-only degraded mode.
      persisting each one before sending it.
    - The result is one of these:
      - `Idle`: all work is synchronized.
-     - `Blocked entry`: an entry conflicted or was refused. Reload, revalidate,
-       then `revise` or `abandon` it.
+     - `Blocked entry`: the entry needs a decision; see its state.
+       - `Conflicted` or `Refused`: reload, revalidate, then `revise` or
+         `abandon` it.
+       - `OutcomeUnknown`: GitHub cannot tell whether it landed (section 3).
+         Nothing after it is sent, and it is never discarded, at sign-out
+         either. See "Settling an unknown outcome" below.
      - `Deferred reason`: try again later.
 5. **Status.** Show `OfflineQueue.status queue`. Use `prune` to drop
    synchronized and abandoned entries.
+
+**Settling an unknown outcome.** Show the person the entry and the current
+records it names. Then record what they decide with
+`OfflineQueue.settleUnknown sequence decision queue`, `Save`, and send
+`SyncEvent.Resolved` if you use `SyncSchedule`:
+
+- `UnknownDecision.SendAgain`: the entry is sent again. Its changes still
+  expect the revisions they were made on, so if it did land you get a
+  conflict, not a second write. The exception is a record that has since
+  returned to the state the change expected, such as a created record that was
+  deleted: sending again writes it again. Check the current records first.
+- `UnknownDecision.GiveUp reason`: the entry is abandoned, and stays visible
+  until pruned. It may have landed.
+
+Neither marks the entry synchronized. Never choose for the person.
+
+**Text the queue refuses.** `enqueue`, `enqueueFor`, `revise`, `abandon` and
+`settleUnknown` answer `QueueError.InvalidOperation` for text that looks like a
+credential or holds half an emoji, so one entry cannot stop the others from
+being saved. Handle it for `abandon` too, when a person types the reason. A
+queue stored by an earlier version that already holds half an emoji loads as
+`QueueStoreFailure.Corrupt` in localStorage. In IndexedDB, opening it fails as
+`arca.limen.undecodable.record`, and `LimenQueue.own` tries the next store in
+your options. The stored queue is left in place.
 
 The queue holds operations, not records. Reads always go to GitHub, which
 stays authoritative (ARCA-OFF-006).
@@ -339,7 +375,7 @@ application cannot mark unsaved work as persisted, by design or by accident:
   `{ entry with State = ... }` and `{ queue with Entries = ... }` do not
   compile. Change the queue only with its commands: `enqueue`, `enqueueFor`,
   `markInFlight`, `recordResult`, `recordReconciliation`, `recover`,
-  `revise`, `abandon`, `prune`, the new `discardUnsent`, or `OfflineSync`.
+  `revise`, `abandon`, `settleUnknown`, `prune`, the new `discardUnsent`, or `OfflineSync`.
   `OfflineQueue.decode` reads a queue Arca persisted.
 - `CommitReceipt` is minted only by a provider. Read `receipt.ChangeToken`,
   `receipt.Revisions` and the new `receipt.IdempotencyKey`, but do not build
@@ -598,6 +634,9 @@ match ReadCache.revalidate (ProviderObservation.Current state) cached with
   - `Export.take provider ns 3 |> Async.map (Result.map Export.encode)` gives
     a canonical, hash-verified archive of everything the namespace stores.
   - Keep it as a backup. `Export.decode` verifies it before use.
+  - `Skipped` names what the namespace holds but Arca cannot address, such as
+    `records/.gitkeep`. The archive does not hold those files. `Listing`,
+    `Snapshot` and `MigrationReport` report them the same way.
 - **Moving data, or changing record schemas.**
   - Never edit the configured location (ARCA-LOC-009). Build a
     `MigrationPlan` (source and target namespaces, transform, batch size).

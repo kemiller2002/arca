@@ -89,7 +89,7 @@ type SyncDirective =
     /// Wait for the connection; probe at this time if no signal came.
     | AwaitConnection of probeAt: DateTimeOffset
     /// Only the application can unblock synchronization: a conflict, a
-    /// refused entry, a missing credential or a permanent failure. Never
+    /// refused entry, an outcome the provider cannot tell, a missing credential or a permanent failure. Never
     /// retried automatically, nor on an edit; `Resolved` allows one attempt.
     | AwaitApplication
 
@@ -100,8 +100,8 @@ type SyncEvent =
     /// a backoff and never retries what awaits the application.
     | Changed
     /// The application resolved what synchronization was waiting for: it
-    /// revised or abandoned a conflicted or refused entry, or supplied a
-    /// credential. It allows one attempt. Send it for that act only, never
+    /// revised or abandoned a conflicted or refused entry, settled an unknown
+    /// outcome, or supplied a credential. It allows one attempt. Send it for that act only, never
     /// on an edit or a keystroke: each one is an attempt.
     | Resolved
     /// The host began the attempt the schedule made due.
@@ -375,7 +375,8 @@ type SaveState =
     | Conflict of paths: string list
     /// A credential is needed before anything can be sent.
     | NeedsCredential
-    /// The provider refused a change or failed permanently.
+    /// The provider refused a change, failed permanently, or cannot tell
+    /// whether a change was saved.
     | FailedPermanently of reason: string
 
 [<RequireQualifiedAccess>]
@@ -398,6 +399,9 @@ module SaveState =
             | Some Deferral.Permanent, SyncDirective.AwaitApplication -> SaveState.FailedPermanently "the provider refused the change"
             | _ when schedule.Attempting && status.OutcomeUnknown > 0 -> SaveState.CheckingOutcome
             | _ when schedule.Attempting || status.InFlight > 0 -> SaveState.Sending
+            // The last attempt found that the provider cannot tell.
+            | None, SyncDirective.AwaitApplication when status.OutcomeUnknown > 0 ->
+                SaveState.FailedPermanently "whether the change was saved cannot be determined"
             // Offline comes before an unsettled outcome: nothing can be
             // checked until the connection returns (review finding 4).
             | _, SyncDirective.AwaitConnection _ -> SaveState.WaitingForConnection
