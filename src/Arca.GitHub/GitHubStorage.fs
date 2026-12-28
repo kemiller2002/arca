@@ -4,6 +4,7 @@ open System
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
+open Aegis.Integration.GitHub
 open Arca
 
 /// The GitHub provider with reads pinned to a commit, over one session
@@ -109,7 +110,10 @@ module GitHubStorage =
 
     type private Contents =
         | File of revision: string * size: int64 * content: string option
-        | Folder of entries: ListEntry list
+        /// `reported` counts every entry GitHub returned, those Arca cannot
+        /// address (`skipped`) included, so a cut-off listing is never taken
+        /// for a complete one.
+        | Folder of entries: ListEntry list * skipped: string list * reported: int
         | Missing
 
     let private contentsAt (credential: AccessToken) (reference: string) (repositoryPath: string) (root: RelativePath) : Op<Contents> =
@@ -141,20 +145,24 @@ module GitHubStorage =
                 let parseFolder (element: JsonElement) =
                     Api.items element
                     |> Option.map (fun items ->
-                        items
-                        |> List.choose (fun item ->
-                            match Api.text "name" item, Api.text "sha" item, Api.text "type" item with
-                            | Some name, Some sha, Some kind ->
-                                match Segment.create name |> Result.bind (fun segment -> RelativePath.ofSegments (RelativePath.segments root @ [ segment ])) with
-                                | Ok path ->
-                                    Some
+                        let entries, skipped =
+                            items
+                            |> List.choose (fun item ->
+                                match Api.text "name" item, Api.text "sha" item, Api.text "type" item with
+                                | Some name, Some sha, Some kind ->
+                                    match RelativePath.child root name with
+                                    | Ok path ->
                                         { Path = path
                                           Revision = Revision sha
                                           SizeBytes = Api.integer "size" item |> Option.defaultValue 0L
                                           IsFolder = (kind = "dir") }
-                                | Error _ -> None
-                            | _ -> None)
-                        |> Folder)
+                                        |> Choice1Of2
+                                        |> Some
+                                    | Error _ -> Some(Choice2Of2 name)
+                                | _ -> None)
+                            |> Listing.partition
+
+                        Folder(entries, skipped, items.Length))
 
                 let parse (element: JsonElement) =
                     match parseFile element with
@@ -188,7 +196,7 @@ module GitHubStorage =
                 match contents with
                 | Missing -> return NamespaceToken EmptyNamespace
                 | File _ -> return! Op.fail (StorageFailure.ProviderFailed("ARCA.NOT_A_FOLDER", false, $"{parent} is an object"))
-                | Folder entries ->
+                | Folder(entries, _, reported) ->
                     let root =
                         entries
                         |> List.tryFind (fun entry -> RelativePath.segments entry.Path |> List.map Segment.value = [ Segment.value name ])
@@ -199,13 +207,13 @@ module GitHubStorage =
                         return NamespaceToken $"git-tree:{tree}"
                     | Some _ ->
                         return! Op.fail (StorageFailure.ProviderFailed("ARCA.NOT_A_FOLDER", false, $"{RelativePath.render ns.Root} is an object"))
-                    | None when entries.Length >= session.Config.ListingLimit ->
+                    | None when reported >= session.Config.ListingLimit ->
                         return!
                             Op.fail (
                                 StorageFailure.ProviderFailed(
                                     "ARCA.GITHUB.PARTIAL_LISTING",
                                     false,
-                                    $"{parent} lists {entries.Length} entries, so the namespace root cannot be shown absent"
+                                    $"{parent} lists {reported} entries, so the namespace root cannot be shown absent"
                                 )
                             )
                     | None -> return NamespaceToken EmptyNamespace
@@ -305,14 +313,15 @@ module GitHubStorage =
             let! contents = contentsAt credential commit (RelativePath.render full) prefix
 
             match contents with
-            | Missing -> return { Entries = []; Complete = true }
+            | Missing -> return { Entries = []; Complete = true; Skipped = [] }
             | File _ -> return! Op.fail (StorageFailure.ProviderFailed("ARCA.NOT_A_FOLDER", false, $"{RelativePath.render full} is an object"))
-            | Folder entries ->
+            | Folder(entries, skipped, reported) ->
                 let! session = Op.session
 
                 return
                     { Entries = entries
-                      Complete = entries.Length < session.Config.ListingLimit }
+                      Complete = reported < session.Config.ListingLimit
+                      Skipped = skipped }
         }
 
     /// Lists what lies directly under a namespace-relative prefix (the
@@ -362,8 +371,29 @@ module GitHubStorage =
 
         walk [ prefix ] 0 { Objects = 0; Bytes = 0L; Folders = 0; Complete = true }
 
-    let private resolveError (error: ResolveError) =
+    /// The conversation with the last response's headers beside its result: a
+    /// failure classified through Aegis does not carry the reset time.
+    let rec private withLastHeaders (headers: Map<string, string>) (conversation: Conversation<'a>) : Conversation<'a * Map<string, string>> =
+        match conversation with
+        | Done value -> Done(value, headers)
+        | Send(request, next) ->
+            Send(
+                request,
+                fun outcome ->
+                    let latest =
+                        match outcome with
+                        | HttpOutcome.Response(_, latest, _) -> latest
+                        | _ -> Map.empty
+
+                    next outcome |> withLastHeaders latest
+            )
+        | Wait(delay, next) -> Wait(delay, next >> withLastHeaders headers)
+        | RequestToken next -> RequestToken(next >> withLastHeaders headers)
+
+    let private resolveError (headers: Map<string, string>) (error: ResolveError) =
         match error with
+        | ResolveError.Call(CallFailure.Failed(GitHubFailure.RateLimited retryAfter)) ->
+            StorageFailure.RateLimited(retryAfter, Faults.resetAt headers)
         | ResolveError.CredentialUnavailable unavailable ->
             StorageFailure.Refused(WriteRefusal.CredentialUnavailable(unavailableReason unavailable))
         | ResolveError.CredentialRejected -> StorageFailure.Refused(WriteRefusal.CredentialUnavailable "rejected by GitHub")
@@ -382,9 +412,10 @@ module GitHubStorage =
             | Some known -> Done(Ok known, session)
             | None ->
                 Identity.resolve session.Config
-                |> Conversation.map (fun result ->
+                |> withLastHeaders Map.empty
+                |> Conversation.map (fun (result, headers) ->
                     match result with
-                    | Error error -> Error(resolveError error), session
+                    | Error error -> Error(resolveError headers error), session
                     | Ok resolved ->
                         match CapabilitySnapshot.checkRepository session.PinnedRepositoryId resolved with
                         | Error refusal -> Error(StorageFailure.Refused refusal), session
@@ -459,12 +490,7 @@ module GitHubStorage =
                     let message = body.ToLowerInvariant()
 
                     if Faults.isRateLimited status headers then
-                        let retryAfter =
-                            match Http.header "retry-after" headers |> Option.map Int32.TryParse with
-                            | Some(true, seconds) -> Some(TimeSpan.FromSeconds(float seconds))
-                            | _ -> None
-
-                        Ok(Refused(StorageFailure.RateLimited(retryAfter, None))), session
+                        Ok(Refused(StorageFailure.RateLimited(Faults.retryAfter headers, Faults.resetAt headers))), session
                     // A server error may follow an applied update: the write may
                     // have landed, so it is reconciled, never assumed unapplied
                     // (ARCA-OUT-001; Indy-init RF-F-3, R7-REM-002).
@@ -504,41 +530,67 @@ module GitHubStorage =
                 | HttpOutcome.Failed _
                 | HttpOutcome.OutcomeUnknown _ -> Ok Unknown, session)
 
-    /// Commits whose message carries the key, walking back from the head to
-    /// the operation's base commit (at most one page of history).
-    let private searchHistory (credential: AccessToken) (tip: string) (pending: PendingReconciliation) : Op<ReconcileOutcome> =
+    /// The most commits a reconciliation reads back through. Past it the
+    /// outcome stays unknown (`ReconcileOutcome.StillUnknown`) and a person
+    /// decides: `OfflineQueue.settleUnknown` for a queued entry.
+    [<Literal>]
+    let MaxReconciledCommits = 2000
+
+    /// The most commits GitHub returns per page.
+    [<Literal>]
+    let private HistoryPageSize = 100
+
+    /// The commits on one page of history, newest first, and whether the page
+    /// was full, so that older ones may follow.
+    let private historyPage (credential: AccessToken) (tip: string) (page: int) : Op<(string * string) list * bool> =
         op {
             let! session = Op.session
-            let (ChangeToken baseCommit) = pending.Base
-            let! response = Session.get credential false $"{Api.repositoryPath session.Config}/commits?sha={tip}&per_page=100"
+            let! response = Session.get credential false $"{Api.repositoryPath session.Config}/commits?sha={tip}&per_page={HistoryPageSize}&page={page}"
 
             if response.Status <> 200 then
                 return! unexpected response
             else
-                let! commits =
+                return!
                     parseBody
                         (fun element ->
                             Api.items element
-                            |> Option.map (
-                                List.choose (fun item ->
-                                    match Api.text "sha" item, Api.child "commit" item |> Option.bind (Api.text "message") with
-                                    | Some sha, Some message -> Some(sha, message)
-                                    | _ -> None)
-                            ))
-                        response
+                            |> Option.map (fun items ->
+                                let commits =
+                                    items
+                                    |> List.choose (fun item ->
+                                        match Api.text "sha" item, Api.child "commit" item |> Option.bind (Api.text "message") with
+                                        | Some sha, Some message -> Some(sha, message)
+                                        | _ -> None)
 
+                                commits, items.Length >= HistoryPageSize))
+                        response
+        }
+
+    /// Searches for the operation's commit, by its namespace and idempotency
+    /// key, back from the head to the commit it was built on. It stays unknown
+    /// when history ends first (it was rewritten) or `MaxReconciledCommits`
+    /// were read.
+    let private searchHistory (credential: AccessToken) (ns: Namespace) (tip: string) (pending: PendingReconciliation) : Op<ReconcileOutcome> =
+        let (ChangeToken baseCommit) = pending.Base
+
+        let rec search page : Op<ReconcileOutcome> =
+            op {
+                let! commits, full = historyPage credential tip page
                 let beforeBase = commits |> List.takeWhile (fun (sha, _) -> sha <> baseCommit)
                 let reachedBase = beforeBase.Length < commits.Length
 
-                match beforeBase |> List.tryFind (fun (_, message) -> Commit.carriesKey pending.IdempotencyKey message) with
+                match beforeBase |> List.tryFind (fun (_, message) -> Commit.carriesOperation ns pending.IdempotencyKey message) with
                 | Some(sha, _) ->
                     return
                         ReconcileOutcome.Landed(CommitReceipt.mint pending.IdempotencyKey (ChangeToken sha) pending.Revisions)
                 | None when reachedBase -> return ReconcileOutcome.NotLanded
+                | None when full && page * HistoryPageSize < MaxReconciledCommits -> return! search (page + 1)
                 | None -> return ReconcileOutcome.StillUnknown pending
-        }
+            }
 
-    let private reconcileWith (credential: AccessToken) (pending: PendingReconciliation) : Op<ReconcileOutcome> =
+        search 1
+
+    let private reconcileWith (credential: AccessToken) (ns: Namespace) (pending: PendingReconciliation) : Op<ReconcileOutcome> =
         op {
             let! (ChangeToken tip) = head credential
             let! session = Op.session
@@ -560,20 +612,21 @@ module GitHubStorage =
                     | "ahead" ->
                         return
                             ReconcileOutcome.Landed(CommitReceipt.mint pending.IdempotencyKey (ChangeToken candidate) pending.Revisions)
-                    | _ -> return! searchHistory credential tip pending
-                | 404 -> return! searchHistory credential tip pending
+                    | _ -> return! searchHistory credential ns tip pending
+                | 404 -> return! searchHistory credential ns tip pending
                 | _ -> return! unexpected response
-            | None -> return! searchHistory credential tip pending
+            | None -> return! searchHistory credential ns tip pending
         }
 
     /// Settles an unknown outcome by inspecting GitHub (ARCA-OUT-002): the
     /// candidate commit is in the branch history, or a commit carrying the
-    /// operation's idempotency key is, or neither is.
+    /// operation's idempotency key in this namespace is, or neither is. When
+    /// GitHub cannot tell, within `MaxReconciledCommits`, it is StillUnknown.
     let reconcile (ns: Namespace) (pending: PendingReconciliation) : Op<ReconcileOutcome> =
         op {
             do! checkLocation ns
             let! credential = token
-            return! reconcileWith credential pending
+            return! reconcileWith credential ns pending
         }
 
     /// Commits an operation as one atomic commit on the configured branch
@@ -695,7 +748,7 @@ module GitHubStorage =
                     | Raced ->
                         return! Op.fail (StorageFailure.ProviderFailed("ARCA.GITHUB.CONTENTION", true, "the branch kept moving; try again"))
                     | Unknown ->
-                        let! settled = Op.attempt (reconcileWith credential pending)
+                        let! settled = Op.attempt (reconcileWith credential ns pending)
 
                         match settled with
                         | Ok(ReconcileOutcome.Landed landed) -> return landed

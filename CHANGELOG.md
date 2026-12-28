@@ -9,6 +9,58 @@ release may change the API; pin an exact version.
 
 ## [Unreleased]
 
+### Added
+
+- `OfflineQueue.settleUnknown` and `UnknownDecision` (`SendAgain`, `GiveUp`):
+  an explicit decision on a queued entry when the provider cannot tell whether
+  it landed. It never marks the entry synchronized.
+- `GitHubStorage.MaxReconciledCommits` (2,000): how far reconciliation reads
+  back.
+- `Commit.carriesOperation`: a commit carries an operation's key in its own
+  namespace.
+- `Skipped` on `Listing`, `Snapshot`, `ExportArchive` and `MigrationReport`:
+  the names Arca cannot address, such as `.gitkeep`. An export writes them only
+  when there are some, so other archives keep their exact text.
+- `OperationError.InvalidText`: a text holds half of a surrogate pair.
+
+### Changed
+
+- When the provider answers `StillUnknown`, `OfflineSync` returns `Blocked`
+  with the entry, still `OutcomeUnknown`, instead of deferring forever.
+  `SyncSchedule` then awaits the application, and `SaveState` is
+  `FailedPermanently` instead of `CheckingOutcome`.
+- `enqueue`, `enqueueFor`, `revise` and `abandon` answer `InvalidOperation` for
+  text that could not be saved, a reason included.
+- `Operation.create` refuses a credential in the actor id, correlation id and
+  idempotency key, as it did in the other fields.
+- Source changes: code that builds a `Listing`, `Snapshot`, `ExportArchive` or
+  `MigrationReport` sets `Skipped`, and an exhaustive match on `OperationError`
+  needs `InvalidText`.
+
+### Fixed
+
+- Reconciliation read only the newest 100 commits, so an entry stayed unknown,
+  and blocked the queue, once 100 others had landed. It now pages back to the
+  commit the entry was built on.
+- Reconciliation, on GitHub and in memory, took another application's or
+  dataset's commit with an equal idempotency key for the entry's own.
+- Half an emoji in one change made the whole stored queue throw when loaded.
+  It is refused when the change is created, and a queue that already holds one
+  loads as a typed failure.
+- A folder at GitHub's listing limit that held a name Arca does not allow was
+  reported complete, so an export or migration could miss records.
+- A credential in an abandoned entry's reason stopped every later save.
+- "Basic responsibilities" and similar plain words after `basic`, `token` or
+  `bearer` were taken for a credential. A value in an `Authorization` header
+  is refused whatever its letters. The cost: after a bare `bearer`, `token` or
+  `basic`, a value made only of plain lower-case or capitalized words, or up to
+  23 such letters, is no longer refused.
+- GitHub's rate-limit reset time was lost at the identity check and the ref
+  update, so the next attempt came too early.
+- Under GitHub's secondary limit the primary window's reset time was reported
+  too, so an application could wait up to an hour instead of the minutes GitHub
+  asked for.
+
 ## [0.7.1] — 2026-11-25
 
 A patch release (WI-0044). Arca's source and public API are unchanged from

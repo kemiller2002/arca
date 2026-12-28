@@ -364,6 +364,118 @@ let ``transitions apply only to the entry and state they name`` () =
     Assert.Equal(Error(QueueError.NotApplicable 1L), OfflineQueue.recordResult 1L (Error(StorageFailure.Conflicted [])) queue |> Result.map ignore)
     Assert.Equal(Error(QueueError.NotApplicable 1L), OfflineQueue.revise 1L (create "z") queue |> Result.map ignore)
 
+let private refusedAsInvalid (result: Result<OfflineQueue, QueueError>) =
+    match result with
+    | Error(QueueError.InvalidOperation _) -> ()
+    | other -> failwith $"expected InvalidOperation, got {other}"
+
+let private halfEmoji = "\U0001F600".Substring(0, 1)
+
+[<Fact>]
+let ``a reason that could not be saved is refused when the entry is abandoned (ARCA-AUTH-002)`` () =
+    let queue = enqueueAll [ create "a"; create "b" ]
+    OfflineQueue.abandon 1L ("rotated ghp_" + String.replicate 36 "a") queue |> refusedAsInvalid
+    OfflineQueue.abandon 1L $"cut {halfEmoji}" queue |> refusedAsInvalid
+
+    let abandoned = OfflineQueue.abandon 1L "Basic responsibilities changed" queue |> ok
+    Assert.Equal(Ok abandoned, OfflineQueue.encode abandoned |> Result.bind OfflineQueue.decode)
+
+[<Fact>]
+let ``whatever an entry records is checked when it is queued or revised, so one entry never blocks saving the rest (ARCA-OFF-002)`` () =
+    let token = "ghp_" + String.replicate 36 "a"
+    let empty = OfflineQueue.create OfflinePolicy.QueueWrites
+    let queued operation = OfflineQueue.enqueue at operation empty |> Result.map fst
+
+    let unsaveable =
+        [ operationIn chrona "x" [ Change.Update(path "notes/a.json", "{}", Revision halfEmoji) ]
+          operationIn chrona "x" [ Change.Create(path $"notes/{token}.json", "{}") ]
+          create "x" |> Operation.requireChangeToken (ChangeToken halfEmoji)
+          create "x" |> Operation.requireNamespaceToken (NamespaceToken token) ]
+
+    for operation in unsaveable do
+        queued operation |> refusedAsInvalid
+
+        let conflicted =
+            enqueueAll [ create "a" ]
+            |> OfflineQueue.markInFlight 1L (ChangeToken "t")
+            |> Result.bind (OfflineQueue.recordResult 1L (Error(StorageFailure.Conflicted [])))
+            |> ok
+
+        OfflineQueue.revise 1L operation conflicted |> refusedAsInvalid
+
+    for subject in [ token; halfEmoji ] do
+        OfflineQueue.enqueueFor (AccountId.ProviderSubject("github", subject)) at (create "x") empty
+        |> Result.map fst
+        |> refusedAsInvalid
+
+[<Fact>]
+let ``another application's or dataset's commit with an equal key is not this entry's (ARCA-OUT-002)`` () =
+    let dataset = Namespace.ofDataset (binding "chrona") (DatasetId.create "org-1" |> ok) None |> ok
+
+    for other in [ summa; dataset ] do
+        let store = InMemoryStore()
+        let token = store.Provider.ChangeToken chrona |> Async.RunSynchronously |> ok
+        let unknown = enqueueAll [ create "a" ] |> OfflineQueue.markInFlight 1L token |> ok |> OfflineQueue.recover
+
+        store.Provider.Commit(operationIn other "a" [ Change.Create(path "notes/other.json", "{}") ])
+        |> Async.RunSynchronously
+        |> ok
+        |> ignore
+
+        let finished, result = unknown |> sync store (MemoryQueueStore().Store)
+        Assert.Equal(SyncStep.Idle, result)
+        Assert.True((OfflineQueue.status finished).Synchronized)
+
+        match store.Provider.Read chrona (path "notes/a.json") |> Async.RunSynchronously |> ok with
+        | ReadOutcome.Found _ -> ()
+        | outcome -> failwith $"synchronized, but the record is {outcome}"
+
+/// Entry 1's outcome is unknown and entry 2 waits behind it.
+let private unknownFirst () =
+    enqueueAll [ create "a"; create "b" ]
+    |> OfflineQueue.markInFlight 1L (ChangeToken "t")
+    |> ok
+    |> OfflineQueue.recover
+
+/// A provider that cannot tell what became of a write.
+let private undecided (store: InMemoryStore) =
+    { store.Provider with Reconcile = fun _ pending -> async { return Ok(ReconcileOutcome.StillUnknown pending) } }
+
+[<Fact>]
+let ``an outcome the provider cannot tell stays unknown and is reported as needing a decision (ARCA-OFF-004)`` () =
+    let queue = unknownFirst ()
+    let next, attempt = OfflineSync.attempt (undecided (InMemoryStore())) (MemoryQueueStore().Store) chrona queue |> Async.RunSynchronously
+    Assert.Equal<OfflineQueue>(queue, next)
+    Assert.Equal(SyncAttempt.Blocked queue.Entries.Head, attempt)
+
+    // Sign-out still never discards it (ARCA-OFF-007).
+    let kept, discarded = OfflineQueue.discardUnsent (fun _ -> true) next
+    Assert.Equal(1, discarded)
+    Assert.Equal<EntryState list>([ EntryState.outcomeUnknown "t" ], states kept)
+
+[<Fact>]
+let ``a person can send an unknown entry again, or give it up; neither claims it landed (ARCA-OFF-009)`` () =
+    let queue = unknownFirst ()
+    let again = OfflineQueue.settleUnknown 1L UnknownDecision.SendAgain queue |> ok
+    Assert.Equal<EntryState list>([ EntryState.pending; EntryState.pending ], states again)
+
+    let given = OfflineQueue.settleUnknown 1L (UnknownDecision.GiveUp "checked by hand") queue |> ok
+    Assert.Equal<EntryState list>([ EntryState.abandoned "checked by hand"; EntryState.pending ], states given)
+    let finished, _ = given |> sync (InMemoryStore()) (MemoryQueueStore().Store)
+    Assert.True((OfflineQueue.status finished).Synchronized)
+
+    OfflineQueue.settleUnknown 1L (UnknownDecision.GiveUp("ghp_" + String.replicate 36 "a")) queue |> refusedAsInvalid
+    Assert.Equal(Error(QueueError.NotApplicable 2L), OfflineQueue.settleUnknown 2L UnknownDecision.SendAgain queue)
+
+[<Fact>]
+let ``sending again an entry that did land is a conflict, never a second write (ARCA-OUT-002)`` () =
+    let store = InMemoryStore()
+    store.Provider.Commit(create "a") |> Async.RunSynchronously |> ok |> ignore
+    let again = OfflineQueue.settleUnknown 1L UnknownDecision.SendAgain (unknownFirst ()) |> ok
+    let after, _ = again |> sync store (MemoryQueueStore().Store)
+    Assert.Equal(EntryState.conflicted [ "notes/a.json" ], after.Entries.Head.State)
+    Assert.Equal(1, (arcaCommits store).Length)
+
 // ---------------------------------------------------------------------------
 // Properties
 // ---------------------------------------------------------------------------
@@ -547,3 +659,16 @@ let ``the queue holds operations, not records: reads go to the provider (ARCA-OF
     match store.Provider.Read chrona (path "notes/a.json") |> Async.RunSynchronously with
     | Ok(ReadOutcome.Found _) -> ()
     | other -> failwith $"expected the synchronized object, got {other}"
+
+[<Fact>]
+let ``a stored queue holding half an emoji loads as a typed failure and is left in place (ARCA-OFF-002)`` () =
+    let browser = FakeLocalStorage()
+    let stored = (OfflineQueue.encode (enqueueAll [ create "a"; create "b" ]) |> ok).Replace("note b", $"note {halfEmoji}")
+    browser.Items["arca.queue.chrona"] <- stored
+    let store = LocalStorageQueue.store browser.Execute LocalStorageQueue.DefaultBudget chrona
+
+    match store.Load() |> Async.RunSynchronously with
+    | Error(QueueStoreFailure.Corrupt _) -> ()
+    | other -> failwith $"expected Corrupt, got {other}"
+
+    Assert.Equal(stored, browser.Items["arca.queue.chrona"])

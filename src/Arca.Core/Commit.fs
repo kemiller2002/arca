@@ -114,7 +114,20 @@ module Commit =
 
     /// True when a commit message carries this operation's idempotency key:
     /// the operation already landed (ARCA-OUT-002).
+    ///
+    /// The key alone: applications that share a repository may choose equal
+    /// keys, so reconciliation uses `carriesOperation`.
     let carriesKey (key: IdempotencyKey) (message: string) =
         match trailers message with
         | Some found -> found.IdempotencyKey = key
+        | None -> false
+
+    /// True when a commit message carries the idempotency key of an operation
+    /// in this namespace: the same application and dataset (ARCA-OUT-002).
+    let carriesOperation (ns: Namespace) (key: IdempotencyKey) (message: string) =
+        match trailers message with
+        | Some found ->
+            found.IdempotencyKey = key
+            && found.Namespace = AppId.value ns.Application
+            && found.Dataset = (ns.Dataset |> Option.map DatasetId.value)
         | None -> false

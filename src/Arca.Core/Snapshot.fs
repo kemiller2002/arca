@@ -10,7 +10,11 @@ type Snapshot =
       /// Every erased record's tombstone, ordered by path (ARCA-INT-005). Not
       /// in `Objects`, so indexes never read them; exports and migrations
       /// carry them, so the records cannot be recreated.
-      Erased: ErasedObject list }
+      Erased: ErasedObject list
+      /// The paths the provider lists that Arca cannot address, such as
+      /// `records/.gitkeep`, relative to the namespace and ordered. Their
+      /// content is not in the snapshot, nor in an export or migration of it.
+      Skipped: string list }
 
 /// Why a snapshot could not be taken.
 [<RequireQualifiedAccess>]
@@ -42,16 +46,24 @@ module Snapshot =
         let byPath (path: 'a -> RelativePath) (items: 'a list) =
             items |> List.sortWith (fun a b -> System.String.CompareOrdinal(RelativePath.render (path a), RelativePath.render (path b)))
 
-        let rec folder (pending: RelativePath list) (found: StoredObject list, erased: ErasedObject list) =
+        let rec folder (pending: RelativePath list) (skipped: string list) (found: StoredObject list, erased: ErasedObject list) =
             async {
                 match pending with
-                | [] -> return Ok(byPath (fun (item: StoredObject) -> item.Path) found, byPath (fun (item: ErasedObject) -> item.Path) erased)
+                | [] ->
+                    return
+                        Ok(
+                            byPath (fun (item: StoredObject) -> item.Path) found,
+                            byPath (fun (item: ErasedObject) -> item.Path) erased,
+                            skipped |> List.sortWith (fun a b -> System.String.CompareOrdinal(a, b))
+                        )
                 | prefix :: rest ->
                     match! list prefix with
                     | Error failure -> return Error(SnapshotError.Provider failure)
                     | Ok listing when not listing.Complete -> return Error(SnapshotError.Incomplete(RelativePath.render prefix))
                     | Ok listing ->
                         let entries = listing.Entries |> List.filter (fun entry -> owns ns entry.Path)
+                        let under = if RelativePath.segments prefix |> List.isEmpty then "" else RelativePath.render prefix + "/"
+                        let skipped = (listing.Skipped |> List.map (fun name -> under + name)) @ skipped
                         let folders = entries |> List.filter _.IsFolder |> List.map _.Path
                         let files = entries |> List.filter (fun entry -> not entry.IsFolder) |> List.map _.Path
 
@@ -71,10 +83,10 @@ module Snapshot =
 
                         match! read files (found, erased) with
                         | Error error -> return Error error
-                        | Ok gathered -> return! folder (folders @ rest) gathered
+                        | Ok gathered -> return! folder (folders @ rest) skipped gathered
             }
 
-        folder [ RelativePath.empty ] ([], [])
+        folder [ RelativePath.empty ] [] ([], [])
 
     /// Every object the namespace holds, read between two equal change tokens
     /// so the view is consistent; retried up to `attempts` times while the
@@ -90,7 +102,7 @@ module Snapshot =
                     | Ok before ->
                         match! walk (provider.List ns) (provider.Read ns) ns with
                         | Error error -> return Error error
-                        | Ok(objects, erased) ->
+                        | Ok(objects, erased, skipped) ->
                             match! provider.ChangeToken ns with
                             | Error failure -> return Error(SnapshotError.Provider failure)
                             | Ok after when after = before ->
@@ -99,7 +111,8 @@ module Snapshot =
                                         { Namespace = ns
                                           ChangeToken = before
                                           Objects = objects
-                                          Erased = erased }
+                                          Erased = erased
+                                          Skipped = skipped }
                             | Ok _ -> return! attempt (remaining - 1)
             }
 
@@ -113,13 +126,14 @@ module Snapshot =
         async {
             match! walk (pinned.List ns) (pinned.Read ns) ns with
             | Error error -> return Error error
-            | Ok(objects, erased) ->
+            | Ok(objects, erased, skipped) ->
                 return
                     Ok
                         { Namespace = ns
                           ChangeToken = pinned.At
                           Objects = objects
-                          Erased = erased }
+                          Erased = erased
+                          Skipped = skipped }
         }
 
     /// The object at a path, if the snapshot holds one.

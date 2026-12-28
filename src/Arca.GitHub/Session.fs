@@ -204,20 +204,6 @@ module Session =
         | CallFailure.Unknown _ -> StorageFailure.ProviderFailed("ARCA.GITHUB.UNKNOWN", true, "the request's outcome is unknown")
         | CallFailure.Cancelled -> StorageFailure.ProviderFailed("ARCA.CANCELLED", true, "the request was cancelled")
 
-    let private retryAfter (headers: Map<string, string>) =
-        Http.header "retry-after" headers
-        |> Option.bind (fun value ->
-            match Int32.TryParse value with
-            | true, seconds when seconds >= 0 -> Some(TimeSpan.FromSeconds(float seconds))
-            | _ -> None)
-
-    let private resetAt (headers: Map<string, string>) =
-        Http.header "x-ratelimit-reset" headers
-        |> Option.bind (fun value ->
-            match Int64.TryParse value with
-            | true, seconds -> Some seconds
-            | _ -> None)
-
     /// Sends a request that is safe to repeat (it changes nothing visible):
     /// network failures, unknown outcomes and 5xx are retried with back-off,
     /// short rate limits are waited out, and a long one is returned as
@@ -238,10 +224,10 @@ module Session =
                             | None -> session
 
                         if Faults.isRateLimited status headers then
-                            match retryAfter headers with
+                            match Faults.retryAfter headers with
                             | Some wait when canRetry && wait <= policy.MaxRateLimitWait ->
                                 Conversation.wait wait |> Conversation.bind (fun () -> loop (attempt + 1) session)
-                            | wait -> Done(Error(StorageFailure.RateLimited(wait, resetAt headers)), session)
+                            | wait -> Done(Error(StorageFailure.RateLimited(wait, Faults.resetAt headers)), session)
                         elif (status = 502 || status = 503 || status = 504) && canRetry then
                             Conversation.wait (backoff policy request.Url attempt)
                             |> Conversation.bind (fun () -> loop (attempt + 1) session)

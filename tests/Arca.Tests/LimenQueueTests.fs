@@ -612,3 +612,31 @@ let ``releasing ownership lets the next tab own the queue`` () =
     first.Release() |> run
     Assert.Equal(OwnershipState.Released, (first.Diagnostics()).Ownership)
     Assert.Equal(OwnershipState.Owner 2L, ((own origin "b" |> owned).Diagnostics()).Ownership)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``an IndexedDB record holding half an emoji reads as Undecodable, never an exception (ARCA-OFF-002)`` (escaped: bool) =
+    let origin = Origin()
+    let queue = own origin "a" |> owned
+    queue.Store.Save(empty |> enqueue "a") |> run |> ok
+    let half = if escaped then "\\ud83d" else "\U0001F600".Substring(0, 1)
+
+    let planted =
+        function
+        | Limen.Contract.Store.Types.OperationResult.Found(Limen.Contract.RawJson text) -> Limen.Contract.Store.Types.OperationResult.Found(Limen.Contract.RawJson(text.Replace("note a", $"note {half}")))
+        | other -> other
+
+    // The browser answers the stored record with the text it holds.
+    let execute request =
+        async {
+            match! (origin.Executor "inspector").Execute request with
+            | Limen.Contract.Store.Types.StoreResult.Committed results -> return Limen.Contract.Store.Types.StoreResult.Committed(results |> List.map planted)
+            | other -> return other
+        }
+
+    let opened = IndexedDbQueue.openDatabase execute |> run |> ok
+
+    match IndexedDbQueue.read execute (Connection.Open opened) (IndexedDbQueue.recordKey chrona) |> run with
+    | Error failure -> Assert.Equal(FailureClass.Undecodable, failure.Class)
+    | Ok record -> failwith $"expected Undecodable, got {record}"

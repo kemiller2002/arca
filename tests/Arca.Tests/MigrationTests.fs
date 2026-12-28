@@ -261,6 +261,37 @@ let ``a tampered export is refused`` () =
     let tampered = text.Replace("not a record", "not a recorD")
     Assert.Equal(Error(ExportError.HashMismatch "notes/readme.txt"), Export.decode tampered)
 
+/// The store with a file Arca cannot address, as Git allows and people add.
+let private withGitkeep (store: InMemoryStore) =
+    let stray =
+        { Path = path "gitkeep"
+          Content = ""
+          Revision = InMemory.revision "" }
+
+    InMemoryStore({ store.State with Objects = store.State.Objects.Add("acme/data@main:apps/chrona/records/chrona.activity/.gitkeep", stray) })
+
+[<Fact>]
+let ``an export names what it could not address, and still succeeds (ARCA-MIG-003)`` () =
+    let plain = Export.take (seeded ()).Provider source 3 |> run |> ok
+    Assert.Empty plain.Skipped
+    Assert.DoesNotContain("skipped", Export.encode plain)
+
+    let archive = Export.take (withGitkeep (seeded ())).Provider source 3 |> run |> ok
+    Assert.Equal<ExportedObject list>(plain.Objects, archive.Objects)
+    Assert.Equal<string list>([ "records/chrona.activity/.gitkeep" ], archive.Skipped)
+    Assert.Equal(Ok archive, Export.encode archive |> Export.decode)
+
+[<Fact>]
+let ``the in-memory listing counts names it cannot address towards its limit (ARCA-API-004)`` () =
+    let store = withGitkeep (seeded ())
+    let all = store.Provider.List source (path "records/chrona.activity") |> run |> ok
+    Assert.True all.Complete
+    store.Arrange(InMemoryFault.ListingLimit all.Entries.Length)
+    let cut = store.Provider.List source (path "records/chrona.activity") |> run |> ok
+    Assert.False cut.Complete
+    Assert.Equal<string list>([ ".gitkeep" ], cut.Skipped)
+    Assert.Equal(all.Entries.Length - 1, cut.Entries.Length)
+
 // ---------------------------------------------------------------------------
 // Migration (ARCA-MIG-002, ARCA-LOC-009)
 // ---------------------------------------------------------------------------
@@ -515,3 +546,11 @@ let ``a relocation between repositories runs through the GitHub adapter`` () =
     Assert.Empty(Manifest.check target (manifestOf into target |> Option.get))
     Assert.Equal(Ok(), Migration.retire from into relocation |> run)
     Assert.Equal<ManifestProblem list>([ ManifestProblem.Retired "M-2026-10-relocate" ], Manifest.check source (manifestOf from source |> Option.get))
+
+[<Fact>]
+let ``a migration reports the source paths it could not copy, on every run (ARCA-MIG-002)`` () =
+    let store = withGitkeep (seeded ())
+    let first = Migration.run store.Provider store.Provider relocation |> run |> ok
+    Assert.Equal<string list>([ "records/chrona.activity/.gitkeep" ], first.Skipped)
+    let again = Migration.run store.Provider store.Provider relocation |> run |> ok
+    Assert.Equal<string list>(first.Skipped, again.Skipped)

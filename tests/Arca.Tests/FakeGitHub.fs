@@ -360,6 +360,7 @@ type Server(owner: string, name: string) =
                 let start = queryValue "sha" |> Option.defaultValue "main"
                 let start = if refs.ContainsKey start then refs[start] else start
                 let limit = queryValue "per_page" |> Option.map int |> Option.defaultValue 30
+                let page = queryValue "page" |> Option.map int |> Option.defaultValue 1
                 let file = queryValue "path"
 
                 // With `path`, only commits that changed that file, as GitHub filters.
@@ -377,7 +378,7 @@ type Server(owner: string, name: string) =
                         | first :: _ -> first <> mine
 
                 let rec walk (id: string) acc =
-                    if List.length acc >= limit || not (commits.ContainsKey id) then
+                    if List.length acc >= limit * page || not (commits.ContainsKey id) then
                         List.rev acc
                     else
                         let next = if touches id then id :: acc else acc
@@ -390,6 +391,9 @@ type Server(owner: string, name: string) =
                     200
                     (arr (
                         walk start []
+                        |> List.indexed
+                        |> List.filter (fun (index, _) -> index >= limit * (page - 1))
+                        |> List.map snd
                         |> List.map (fun id -> obj [ "sha", str id; "commit", obj [ "message", str commits[id].Message ] ])
                     ))
             | _ -> status 404 "Not Found"

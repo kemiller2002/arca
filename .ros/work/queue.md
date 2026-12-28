@@ -50,3 +50,4 @@
 | WI-0045 | Upgrade to echelon-current 1.43.0 (Praxis 3.25.0 -> 3.26.0) | complete |  | medium |
 | WI-0046 | Pin workflow actions to commits | complete |  | medium |
 | WI-0047 | Test sync-schedule rules that no test checked | complete |  | medium |
+| WI-0048 | Fix six offline queue, export and credential check defects | complete |  | medium |

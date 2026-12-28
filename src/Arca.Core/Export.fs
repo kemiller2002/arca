@@ -22,7 +22,10 @@ type ExportArchive =
       BasePath: string
       ChangeToken: string
       /// Ordered by path.
-      Objects: ExportedObject list }
+      Objects: ExportedObject list
+      /// The paths the namespace holds that Arca cannot address, such as
+      /// `records/.gitkeep`: the archive does not hold their content.
+      Skipped: string list }
 
 /// Why an export could not be taken or read back.
 [<RequireQualifiedAccess>]
@@ -35,7 +38,7 @@ type ExportError =
 /// Canonical export (ARCA-MIG-003). The archive is canonical JSON and records
 /// each object's SHA-256, so a backup can be verified before it is trusted.
 /// Corrupt records are exported as stored: an export never repairs or drops
-/// anything.
+/// anything it can address, and names what it cannot (`Skipped`).
 [<RequireQualifiedAccess>]
 module Export =
 
@@ -64,7 +67,8 @@ module Export =
             |> List.sortWith (fun a b -> String.CompareOrdinal(RelativePath.render a.Path, RelativePath.render b.Path))
             |> List.map (fun item ->
                 { Path = RelativePath.render item.Path
-                  Content = item.Content }) }
+                  Content = item.Content })
+          Skipped = snapshot.Skipped }
 
     /// Exports a namespace: a consistent snapshot of everything it stores.
     let take (provider: StorageProvider) (ns: Namespace) (attempts: int) =
@@ -76,8 +80,14 @@ module Export =
 
     /// The archive as canonical text.
     let encode (archive: ExportArchive) =
+        // Written only when there are some, so other archives keep their text.
+        let skipped =
+            match archive.Skipped with
+            | [] -> []
+            | names -> [ "skipped", Json.Array(names |> List.map Json.String) ]
+
         Json.canonicalText (
-            Json.objectOf
+            Json.objectOf (
                 [ "arcaExport", Json.Number(decimal Format)
                   "application", Json.String archive.Application
                   "dataset",
@@ -97,6 +107,8 @@ module Export =
                       |> List.map (fun item ->
                           Json.objectOf [ "path", Json.String item.Path; "content", Json.String item.Content; "sha256", Json.String(hash item.Content) ])
                   ) ]
+                @ skipped
+            )
         )
 
     /// An archive from its text, with every object's hash verified.
@@ -121,6 +133,14 @@ module Export =
                     | None -> Ok None
                     | Some _ -> corrupt "dataset is not text"
 
+                let skipped =
+                    match Json.field "skipped" value with
+                    | None -> Ok []
+                    | Some(Json.Array names) ->
+                        let texts = names |> List.choose (function Json.String name -> Some name | _ -> None)
+                        if texts.Length = names.Length then Ok texts else corrupt "a skipped path is not text"
+                    | Some _ -> corrupt "skipped is not a list"
+
                 let rec items (pending: Json list) acc =
                     match pending with
                     | [] -> Ok(List.rev acc)
@@ -144,7 +164,8 @@ module Export =
                 with
                 | Ok application, Ok dataset, Ok owner, Ok repository, Ok branch, Ok basePath, Ok token ->
                     items objects []
-                    |> Result.map (fun objects ->
+                    |> Result.bind (fun objects -> skipped |> Result.map (fun skipped -> objects, skipped))
+                    |> Result.map (fun (objects, skipped) ->
                         { Application = application
                           Dataset = dataset
                           Owner = owner
@@ -152,6 +173,7 @@ module Export =
                           Branch = branch
                           BasePath = basePath
                           ChangeToken = token
-                          Objects = objects })
+                          Objects = objects
+                          Skipped = skipped })
                 | _ -> corrupt "the archive's namespace is malformed"
             | _ -> corrupt "the archive is malformed"

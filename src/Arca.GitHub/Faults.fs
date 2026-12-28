@@ -14,11 +14,26 @@ open Aegis.Integration.GitHub
 [<RequireQualifiedAccess>]
 module Faults =
 
-    let private retryAfter (headers: Map<string, string>) =
+    /// GitHub's `retry-after`, when it sent one.
+    let retryAfter (headers: Map<string, string>) =
         Http.header "retry-after" headers
         |> Option.bind (fun value ->
             match Int32.TryParse value with
             | true, seconds when seconds >= 0 -> Some(TimeSpan.FromSeconds(float seconds))
+            | _ -> None)
+
+    let private windowIsSpent headers =
+        Http.header "x-ratelimit-remaining" headers = Some "0"
+
+    /// When GitHub's rate-limit window resets, in Unix seconds, when that window
+    /// is spent. Under the secondary limit it is not, and `retry-after` is the wait.
+    let resetAt (headers: Map<string, string>) =
+        Some headers
+        |> Option.filter windowIsSpent
+        |> Option.bind (Http.header "x-ratelimit-reset")
+        |> Option.bind (fun value ->
+            match Int64.TryParse value with
+            | true, seconds -> Some seconds
             | _ -> None)
 
     /// GitHub answers an exhausted rate limit with 403 or 429 and either
@@ -26,7 +41,7 @@ module Faults =
     /// limit). That is not an authentication failure, whatever its status.
     let isRateLimited status (headers: Map<string, string>) =
         (status = 403 || status = 429)
-        && (Http.header "x-ratelimit-remaining" headers = Some "0"
+        && (windowIsSpent headers
             || (Http.header "retry-after" headers).IsSome)
 
     /// The Aegis failure an HTTP outcome represents, when it is an operational

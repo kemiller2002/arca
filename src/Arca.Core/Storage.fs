@@ -55,7 +55,20 @@ type ListEntry =
 /// (ARCA-API-004).
 type Listing =
     { Entries: ListEntry list
-      Complete: bool }
+      Complete: bool
+      /// The names directly under the prefix that are not valid Arca path
+      /// segments, such as `.gitkeep`. Arca cannot address them, so they are
+      /// not in `Entries`; they still count towards `Complete`.
+      Skipped: string list }
+
+/// Building listings, for Arca's own providers.
+[<RequireQualifiedAccess>]
+module internal Listing =
+
+    /// The entries Arca can address, and the names it skips, in order.
+    let partition (found: Choice<ListEntry, string> list) =
+        found |> List.choose (function Choice1Of2 entry -> Some entry | Choice2Of2 _ -> None),
+        found |> List.choose (function Choice1Of2 _ -> None | Choice2Of2 name -> Some name)
 
 /// What a committed operation produced: the new change token and the new
 /// revision of every path it touched (None for a deleted path), and the
@@ -113,7 +126,9 @@ type ReconcileOutcome =
     | Landed of CommitReceipt
     /// The operation did not land; it may be sent again as is.
     | NotLanded
-    /// The provider's state still does not tell; the obligation stands.
+    /// The provider's state does not tell; the obligation stands, and asking
+    /// again is not expected to help. A person decides: for a queued entry,
+    /// `OfflineQueue.settleUnknown`.
     | StillUnknown of PendingReconciliation
 
 /// Repository growth under a prefix (ARCA-API-005).

@@ -71,7 +71,10 @@ type MigrationReport =
       Written: int
       Commits: int
       /// The source state the target was verified against.
-      VerifiedSource: ChangeToken }
+      VerifiedSource: ChangeToken
+      /// The source paths Arca cannot address, such as `records/.gitkeep`:
+      /// they were not copied.
+      Skipped: string list }
 
 /// The migration workflow (ARCA-MIG-002, ARCA-LOC-009): validate, copy,
 /// verify, activate, then an explicit retirement of the source. Progress is
@@ -357,7 +360,8 @@ module Migration =
                                                                     { Id = MigrationId.value plan.Id
                                                                       Written = written
                                                                       Commits = commits
-                                                                      VerifiedSource = verifiedSource.ChangeToken }
+                                                                      VerifiedSource = verifiedSource.ChangeToken
+                                                                      Skipped = verifiedSource.Skipped }
                                                     | remaining when number >= MaxRounds ->
                                                         return Error(MigrationError.Unverified(remaining |> List.map (Change.path >> RelativePath.render)))
                                                     | _ -> return! round (number + 1) written commits sourceManifest
@@ -375,7 +379,8 @@ module Migration =
                             { Id = MigrationId.value plan.Id
                               Written = 0
                               Commits = 0
-                              VerifiedSource = state.ChangeToken }
+                              VerifiedSource = state.ChangeToken
+                              Skipped = state.Skipped }
             | Ok(_, Some MigrationPhase.Retired) -> return Error(MigrationError.TargetInUse "the target is a retired copy")
             | Ok(manifest, _) -> return! round 1 0 0 manifest
         }

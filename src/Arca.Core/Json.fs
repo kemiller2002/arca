@@ -123,7 +123,8 @@ module Json =
         else
             (value / 1.0000000000000000000000000000m).ToString(CultureInfo.InvariantCulture)
 
-    let private hasLoneSurrogate (text: string) =
+    /// True when text holds half of a surrogate pair, which has no UTF-8 encoding.
+    let internal hasLoneSurrogate (text: string) =
         let rec scan i =
             if i >= text.Length then false
             elif Char.IsHighSurrogate text[i] then
@@ -269,7 +270,9 @@ module Json =
             convert 0 document.RootElement
         with
         | :? JsonException as error -> Error(JsonError.Malformed error.Message)
-        // An escaped lone surrogate (`"\ud800"`) fails when the string is read.
+        // A lone surrogate fails when the text is encoded, or, escaped
+        // (`"\ud800"`), when the string is read.
+        | :? ArgumentException
         | :? InvalidOperationException -> Error JsonError.InvalidString
 
     /// True when `text` is exactly the canonical encoding of the value it holds.
