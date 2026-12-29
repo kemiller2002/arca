@@ -1191,10 +1191,10 @@
       "description": null,
       "tags": [],
       "priority": "medium",
-      "status": "ready",
+      "status": "complete",
       "attachments": [],
       "createdAt": "2026-12-29T07:56:54Z",
-      "updatedAt": "2026-12-29T07:56:55Z",
+      "updatedAt": "2026-12-29T07:56:59Z",
       "createdBy": "unknown",
       "createdByActor": {
         "kind": "agent",
