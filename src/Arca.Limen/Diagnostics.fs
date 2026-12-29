@@ -29,6 +29,58 @@ type OwnershipState =
     /// This tab released it.
     | Released
 
+/// How many changes one person has in one queue that the provider has not
+/// confirmed: counts, never a change's content.
+type DeviceEntries =
+    { /// The stable account id the entries were queued with, as stored
+      /// (`AccountId.toWire`); None for entries that record none. Those may be
+      /// anyone's.
+      AccountId: string option
+      /// The actor id they record.
+      Actor: string
+      /// The provider identity they were recorded with, else the actor: a
+      /// display value, which two accounts may share.
+      Identity: string
+      /// Entries not synchronized and not abandoned.
+      Unsent: int
+      /// How many of `Unsent` may have reached the provider: they were being
+      /// sent, or their outcome is unknown.
+      MayHaveLanded: int
+      /// Entries the application abandoned and has not pruned, counted by the
+      /// reason it gave. Only the application knows which reasons still
+      /// matter to the person.
+      Abandoned: Map<string, int> }
+
+[<RequireQualifiedAccess>]
+module DeviceEntries =
+
+    /// The entries counted per person, in the order they first appear.
+    let internal count (entries: QueueEntry list) =
+        entries
+        |> List.groupBy (fun entry ->
+            let operation = entry.Operation
+            operation.AccountId, operation.ActorId, operation.ProviderIdentity |> Option.defaultValue operation.ActorId)
+        |> List.map (fun ((account, actor, identity), entries) ->
+            let abandoned =
+                entries
+                |> List.choose (fun entry ->
+                    match entry.State with
+                    | EntryState.Abandoned reason -> Some reason
+                    | _ -> None)
+
+            let mayHaveLanded (entry: QueueEntry) =
+                match entry.State with
+                | EntryState.InFlight _
+                | EntryState.OutcomeUnknown _ -> true
+                | _ -> false
+
+            { AccountId = account
+              Actor = actor
+              Identity = identity
+              Unsent = entries.Length - abandoned.Length
+              MayHaveLanded = entries |> List.filter mayHaveLanded |> List.length
+              Abandoned = abandoned |> List.countBy id |> Map.ofList })
+
 /// Something the application must tell the person (LCP-062, LCP-066).
 [<RequireQualifiedAccess>]
 type QueueNotice =
@@ -43,6 +95,12 @@ type QueueNotice =
     | LegacyQueueUnreadable
     /// The localStorage queue was moved into IndexedDB.
     | LegacyQueueAdopted of entries: int
+    /// This queue is not in IndexedDB, but IndexedDB still holds changes for
+    /// the namespace that this tab could not open to write: the entries the
+    /// provider has not confirmed, counted per person, abandoned ones by
+    /// reason. None when there may be some but they cannot be counted. They
+    /// stay where they are, and open again once IndexedDB can be written.
+    | IndexedDbQueuePending of entries: DeviceEntries list option
 
 /// What the application can show about the queue (LCP-073). Every field is a
 /// value; an unknown measurement is None, never zero. Times are the host's.
@@ -117,7 +175,8 @@ module QueueDiagnostics =
         | QueueNotice.LocalQueueLost, QueueNotice.LocalQueueLost
         | QueueNotice.LegacyQueueUnreadable, QueueNotice.LegacyQueueUnreadable
         | QueueNotice.LegacyQueuePending _, QueueNotice.LegacyQueuePending _
-        | QueueNotice.LegacyQueueAdopted _, QueueNotice.LegacyQueueAdopted _ -> true
+        | QueueNotice.LegacyQueueAdopted _, QueueNotice.LegacyQueueAdopted _
+        | QueueNotice.IndexedDbQueuePending _, QueueNotice.IndexedDbQueuePending _ -> true
         | _ -> false
 
     /// Adds a notice, replacing an earlier one of the same kind. An adopted

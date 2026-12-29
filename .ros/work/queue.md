@@ -51,3 +51,4 @@
 | WI-0046 | Pin workflow actions to commits | complete |  | medium |
 | WI-0047 | Test sync-schedule rules that no test checked | complete |  | medium |
 | WI-0048 | Fix six offline queue, export and credential check defects | complete |  | medium |
+| WI-0049 | Clear a device without losing unsent changes | complete |  | medium |

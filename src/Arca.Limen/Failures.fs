@@ -39,6 +39,10 @@ type AdapterFailure =
 [<RequireQualifiedAccess>]
 module AdapterFailure =
 
+    /// The browser's name for a full store, as an open or a probe reports it.
+    [<Literal>]
+    let internal QuotaError = "QuotaExceededError"
+
     let private family =
         function
         | FailureClass.Unavailable -> "unavailable"
@@ -69,6 +73,7 @@ module AdapterFailure =
         | OpenFailure.VersionBlocked -> make FailureClass.Version "blocked" "another page holds an older version open"
         | OpenFailure.Outdated stored -> make FailureClass.Version "outdated" $"the stored version {stored} is newer than this code's"
         | OpenFailure.SchemaMismatch problems -> make FailureClass.Version "schema-mismatch" $"{problems.Length} schema differences"
+        | OpenFailure.Unavailable QuotaError -> make FailureClass.Quota "exceeded" "the browser's storage quota"
         | OpenFailure.Unavailable reason -> make FailureClass.Unavailable "open" reason
         | OpenFailure.Invalid _ -> make FailureClass.Invalid "open" "the pack refused the open request"
         | OpenFailure.Cancelled -> make FailureClass.Unavailable "cancelled" "cancelled"

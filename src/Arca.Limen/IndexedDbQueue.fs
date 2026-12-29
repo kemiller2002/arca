@@ -132,6 +132,13 @@ module IndexedDbQueue =
         | None -> $"arca.queue-held.{AppId.value ns.Application}"
         | Some dataset -> $"arca.queue-held.{AppId.value ns.Application}.{DatasetId.value dataset}"
 
+    /// `heldKey`, from a record's key, for a record found without its namespace.
+    let internal heldKeyOf (recordKey: string) =
+        if recordKey.StartsWith("arca.queue.", StringComparison.Ordinal) then
+            Some("arca.queue-held." + recordKey.Substring "arca.queue.".Length)
+        else
+            None
+
     // -----------------------------------------------------------------------
     // Pure decisions.
     // -----------------------------------------------------------------------
@@ -180,12 +187,28 @@ module IndexedDbQueue =
 
     /// What `decode` answers, or None when the stored text holds a lone
     /// surrogate, which the codec throws on.
-    let private readable (decode: unit -> 'a) =
+    let internal readable (decode: unit -> 'a) =
         try
             Some(decode ())
         with
         | :? ArgumentException
         | :? InvalidOperationException -> None
+
+    /// The entries a record holds that the provider has not confirmed: all
+    /// but the synchronized ones, so an abandoned entry counts. None when the
+    /// record's queue cannot be read.
+    let internal waiting (record: QueueRecord) =
+        let unconfirmed (entry: QueueEntry) =
+            match entry.State with
+            | EntryState.Synchronized _ -> false
+            | _ -> true
+
+        match record.Queue with
+        | None -> Some []
+        | Some text ->
+            readable (fun () -> OfflineQueue.decode text)
+            |> Option.bind Result.toOption
+            |> Option.map (_.Entries >> List.filter unconfirmed)
 
     /// Reads a namespace's record.
     let read (execute: StoreExecutor) (connection: Connection) (key: string) =
@@ -217,6 +240,25 @@ module IndexedDbQueue =
                     return Error(transactFailure operation failure, stored)
                 | Error failure -> return Error(transactFailure operation failure, None)
         }
+
+    /// Runs a request, and when the browser's storage is full, frees space and
+    /// runs it once more. The queue holds the person's unsent work; what
+    /// `freeSpace` gives up is rebuildable, so it goes first (LCP-087).
+    let private freeingSpaceWhen (isFull: 'e -> bool) (freeSpace: (unit -> Async<bool>) option) (attempt: unit -> Async<Result<'a, 'e>>) =
+        async {
+            match! attempt () with
+            | Error failure as refused when isFull failure ->
+                match freeSpace with
+                | Some free ->
+                    match! free () with
+                    | true -> return! attempt ()
+                    | false -> return refused
+                | None -> return refused
+            | other -> return other
+        }
+
+    let private isFull (failure: AdapterFailure) = failure.Class = FailureClass.Quota
+    let private freeingSpace freeSpace attempt = freeingSpaceWhen (fst >> isFull) freeSpace attempt
 
     /// Opens the database: the connection, and whether this open created it.
     let openDatabase (execute: StoreExecutor) =
@@ -359,7 +401,7 @@ module IndexedDbQueue =
                             return Ok current
                         | Ok() ->
                             // Copy.
-                            match! write host.Store cell.Value.Connection "migrate" next (Some record) with
+                            match! freeingSpace freeSpace (fun () -> write host.Store cell.Value.Connection "migrate" next (Some record)) with
                             | Error(_, Some stored) when stored.Epoch > record.Epoch ->
                                 fenced ()
                                 return Error QueueStoreFailure.Unavailable
@@ -437,24 +479,7 @@ module IndexedDbQueue =
                         diagnose (QueueDiagnostics.failed (AdapterFailure.create "save" Database (Some Records) FailureClass.Quota "limit" $"{bytes} bytes over the pack's limit of {limit}"))
                         return Error(QueueStoreFailure.QuotaExceeded(bytes, limit))
                     | Ok() ->
-                        let attempt () = write host.Store state.Connection "save" next (Some state.Observed)
-
-                        let! written =
-                            async {
-                                match! attempt () with
-                                | Error({ Class = FailureClass.Quota }, _) as refused ->
-                                    // The queue holds the person's unsent work; the cache
-                                    // is rebuildable, so it gives up its space first.
-                                    match freeSpace with
-                                    | Some free ->
-                                        match! free () with
-                                        | true -> return! attempt ()
-                                        | false -> return refused
-                                    | None -> return refused
-                                | other -> return other
-                            }
-
-                        match written with
+                        match! freeingSpace freeSpace (fun () -> write host.Store state.Connection "save" next (Some state.Observed)) with
                         | Ok() ->
                             let at = host.Now()
 
@@ -504,38 +529,71 @@ module IndexedDbQueue =
                     update (fun state -> { state with Connection = Connection.Closed; Diagnostics = QueueDiagnostics.ownership OwnershipState.Released state.Diagnostics })
                 } }
 
-    /// Opens and claims the namespace's queue in IndexedDB, with the
-    /// namespace's lock already held by this tab (LCP-059): opens the
-    /// database, raises the fencing epoch with a compare-and-put, and returns
-    /// a store bound to that epoch. A save from an older epoch writes nothing
-    /// and fails as Unavailable. When the database was found newly created
-    /// and this device's evidence says it held unsent changes, the queue
-    /// opens with `LocalQueueLost` (LCP-062).
-    let openOwned (host: LimenHost) (budget: int64) (freeSpace: (unit -> Async<bool>) option) (ns: Namespace) (handle: Limen.Contract.Coordination.Types.LockHandle) =
+    /// Whether this device recorded, outside IndexedDB, that the namespace's
+    /// queue held unsent changes.
+    let private heldEvidence (host: LimenHost) (ns: Namespace) =
         async {
-            match! openDatabase host.Store with
-            | Error failure -> return IndexedDbOpening.Failed failure
+            match! host.LocalStorage(LocalStorageRequest.Get(heldKey ns)) with
+            | LocalStorageOutcome.Success(Some _) -> return true
+            | _ -> return false
+        }
+
+    /// What to say of the IndexedDB queue when IndexedDB cannot be opened:
+    /// unknown when this device held unsent changes, else nothing.
+    let internal unreachable (host: LimenHost) (ns: Namespace) =
+        async {
+            let! held = heldEvidence host ns
+            return if held then Some(QueueNotice.IndexedDbQueuePending None) else None
+        }
+
+    /// What to say of a record left in IndexedDB: who has what waiting in it.
+    let private leftIn (current: QueueRecord option) =
+        match current |> Option.map waiting with
+        | None
+        | Some(Some []) -> None
+        | Some entries -> Some(QueueNotice.IndexedDbQueuePending(entries |> Option.map DeviceEntries.count))
+
+    /// What to say of the IndexedDB queue when this tab may not own it. It is
+    /// read, never claimed, and only when this device recorded that it held
+    /// unsent changes.
+    let internal unowned (host: LimenHost) (ns: Namespace) =
+        async {
+            match! heldEvidence host ns with
+            | false -> return None
+            | true ->
+                match! openDatabase host.Store with
+                | Error _ -> return Some(QueueNotice.IndexedDbQueuePending None)
+                | Ok opened ->
+                    match! read host.Store (connected opened) (recordKey ns) with
+                    | Error _ -> return Some(QueueNotice.IndexedDbQueuePending None)
+                    | Ok current -> return leftIn current
+        }
+
+    /// `openOwned`, with what stays behind in IndexedDB when it fails.
+    let internal openReporting (host: LimenHost) (budget: int64) (freeSpace: (unit -> Async<bool>) option) (ns: Namespace) (handle: Limen.Contract.Coordination.Types.LockHandle) =
+        async {
+            match! freeingSpaceWhen isFull freeSpace (fun () -> openDatabase host.Store) with
+            | Error failure ->
+                let! behind = unreachable host ns
+                return IndexedDbOpening.Failed failure, behind
             | Ok opened ->
                 let connection = connected opened
                 let key = recordKey ns
 
                 match! read host.Store connection key with
-                | Error failure -> return IndexedDbOpening.Failed failure
+                | Error failure -> return IndexedDbOpening.Failed failure, Some(QueueNotice.IndexedDbQueuePending None)
                 | Ok current ->
                     let claimed = claim key current
 
-                    match! write host.Store connection "claim" claimed current with
-                    | Error({ Class = FailureClass.Conflict }, _) -> return IndexedDbOpening.Contended
-                    | Error(failure, _) -> return IndexedDbOpening.Failed failure
+                    match! freeingSpace freeSpace (fun () -> write host.Store connection "claim" claimed current) with
+                    | Error({ Class = FailureClass.Conflict }, _) -> return IndexedDbOpening.Contended, None
+                    | Error(failure, _) -> return IndexedDbOpening.Failed failure, leftIn current
                     | Ok() ->
-                        let! held = host.LocalStorage(LocalStorageRequest.Get(heldKey ns))
+                        let! heldMarked = heldEvidence host ns
 
-                        let heldMarked =
-                            match held with
-                            | LocalStorageOutcome.Success(Some _) -> true
-                            | _ -> false
-
-                        let lost = opened.Created = Some true && heldMarked
+                        // The evidence without the record: the browser recreated
+                        // the database, in this open or in an earlier one.
+                        let lost = heldMarked && (opened.Created = Some true || current.IsNone)
 
                         let notices = if lost then [ QueueNotice.LocalQueueLost ] else []
 
@@ -548,5 +606,20 @@ module IndexedDbQueue =
                               AskedPersist = false
                               Diagnostics = QueueDiagnostics.create DurabilityMode.IndexedDb (OwnershipState.Owner claimed.Epoch) budget notices }
 
-                        return IndexedDbOpening.Opened(owned host budget freeSpace ns handle state)
+                        return IndexedDbOpening.Opened(owned host budget freeSpace ns handle state), None
+        }
+
+    /// Opens and claims the namespace's queue in IndexedDB, with the
+    /// namespace's lock already held by this tab (LCP-059): opens the
+    /// database, raises the fencing epoch with a compare-and-put, and returns
+    /// a store bound to that epoch. A save from an older epoch writes nothing
+    /// and fails as Unavailable. When opening or claiming fails on the browser's
+    /// quota, `freeSpace` runs and it is tried once more, as a save is
+    /// (LCP-087). When this device's evidence says it held unsent changes and
+    /// the record is gone, the browser recreated the database, and the queue
+    /// opens with `LocalQueueLost` (LCP-062).
+    let openOwned (host: LimenHost) (budget: int64) (freeSpace: (unit -> Async<bool>) option) (ns: Namespace) (handle: Limen.Contract.Coordination.Types.LockHandle) =
+        async {
+            let! opening, _ = openReporting host budget freeSpace ns handle
+            return opening
         }

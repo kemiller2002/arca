@@ -22,6 +22,17 @@ release may change the API; pin an exact version.
   the names Arca cannot address, such as `.gitkeep`. An export writes them only
   when there are some, so other archives keep their exact text.
 - `OperationError.InvalidText`: a text holds half of a surrogate pair.
+- `LimenDevice.inspect`, `clearSent` and `clearSeen`: clearing a device refuses
+  while entries wait, with counts per queue and account, abandoned entries by
+  reason, and deletes them only when the caller passes back what the person was
+  told and it is still the same. Each queue is checked and emptied in one
+  transaction, all of them together where they fit the pack's limit. Another
+  account's entries need `ClearScope.EveryAccount`, and entries that name only
+  an actor need `ClearScope.AccountAndActor`; an unreadable queue is never
+  deleted. `LimenDevice.clear` still deletes everything whatever waits.
+- `QueueNotice.IndexedDbQueuePending`: the queue is in localStorage or memory
+  while IndexedDB still holds entries, with the same counts, or None when they
+  cannot be counted. Also when memory is used because Web Locks are missing.
 
 ### Changed
 
@@ -35,10 +46,20 @@ release may change the API; pin an exact version.
   idempotency key, as it did in the other fields.
 - Source changes: code that builds a `Listing`, `Snapshot`, `ExportArchive` or
   `MigrationReport` sets `Skipped`, and an exhaustive match on `OperationError`
-  needs `InvalidText`.
+  needs `InvalidText`. An exhaustive match on `QueueNotice` needs
+  `IndexedDbQueuePending`.
 
 ### Fixed
 
+- With the browser's storage full, opening the IndexedDB database or claiming
+  the queue in it gave up at once and fell back to localStorage. Each now frees
+  space and is tried once more, as a save is. So is the move of the
+  localStorage queue. An open refused for lack of room is now
+  `FailureClass.Quota` (`arca.limen.quota.exceeded`), not `Unavailable`.
+- `LimenDevice.clear` left the mark that the device held unsent changes, so the
+  next open reported `LocalQueueLost` for changes deleted on purpose.
+- `LocalQueueLost` was not reported when something else had opened the
+  recreated database first, such as another namespace's queue.
 - Reconciliation read only the newest 100 commits, so an entry stayed unknown,
   and blocked the queue, once 100 others had landed. It now pages back to the
   commit the entry was built on.

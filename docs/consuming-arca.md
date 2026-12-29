@@ -486,6 +486,22 @@ never at open (OQ-LIMEN-IDB-004).
 after this device held unsent changes. Tell the person those changes are
 gone.
 
+**`IndexedDbQueuePending`** (next release). IndexedDB could not be used, so
+this queue is in localStorage or memory, but IndexedDB still holds changes.
+- `Some people`: the entries the provider has not confirmed, counted per
+  person: `Unsent`, and `Abandoned` by the reason your application gave. Arca
+  does not know which abandoned entries still matter. Count the reasons that
+  do, and say nothing when none does.
+- `None`: there may be some, but they cannot be counted. Say so; never say
+  none.
+
+It also comes when memory is used because the browser has no Web Locks.
+
+Nothing is lost: they open again once IndexedDB can be written. When the
+browser's storage is full, opening the queue first runs `FreeSpace` and tries
+once more, as saving does. `FreeSpace` must give up only what can be rebuilt.
+`cache.FreeSpace` needs the cache open, so open the cache before the queue.
+
 **Sign-out** (`SharedDevicePolicy`, `SignOut.plan`). From 0.4.0, match
 accounts by a **stable account id**, never a display name (ARCA-OFF-007).
 Two people can share a display name, and matching by it can discard
@@ -616,8 +632,61 @@ match ReadCache.revalidate (ProviderObservation.Current state) cached with
   `ClearCache` is set, call `cache.Store.Clear(CacheScope.Account account)`.
   It is one `deleteRange`. Under `Ask`, when the person keeps their unsent
   changes, the cache is kept too (OQ-LIMEN-IDB-002).
-- **Clear this device.** `LimenDevice.clear host` deletes both databases. It
-  answers `Blocked` while another tab holds a connection.
+- **Clear this device** (next release). Use `clearSent`, then `clearSeen`:
+
+  ```fsharp
+  match! LimenDevice.clearSent host with
+  | DeviceClearing.Cleared cleared -> ()              // cleared.Cache: is the read cache gone too?
+  | DeviceClearing.Refused(reason, contents) -> ()    // nothing was deleted
+  | DeviceClearing.Failed failure -> ()               // nothing was deleted
+
+  // After naming contents.Queues to the person, and they confirmed:
+  let! outcome = LimenDevice.clearSeen host (ClearScope.Account who) contents
+  ```
+
+  - `clearSent` refuses while any entry is not synchronized. `contents.Queues`
+    counts them per queue and person.
+  - An abandoned entry that was not pruned refuses too, and is counted by its
+    reason. If only reasons that no longer matter are left, call `clearSeen`
+    with the same `contents` at once, without asking the person. Or `prune` the
+    queue and save it when you abandon an entry that is settled.
+  - `clearSeen` deletes exactly those entries. If one was added, sent or
+    changed since, it refuses as `Changed` and answers what is there now.
+  - `ClearScope.Account who` refuses while another account's entries are here,
+    or entries that name no account. `ClearScope.EveryAccount` deletes them
+    too; ask for that explicitly.
+  - Entries queued before 0.4.0 name no account. If their actor id is one your
+    application keeps stable and unique (`github:1001`), say that it is this
+    account's: `ClearScope.AccountAndActor(who, actor)`. The match is exact.
+    `DeviceEntries.Actor` shows it. Never pass a display name.
+  - A queue that cannot be read is never deleted: `Unreadable`.
+  - Each queue is checked and emptied in one transaction, so a change that
+    another tab saves in between is kept. All queues go in the same
+    transaction while they fit the store pack's limit (8 MiB by default).
+    Larger ones go in several.
+  - `cleared.Remaining` is what waits on the device now: a queue another tab
+    created or changed while this tab was clearing. It was left alone. It is
+    usually empty; when it is not, tell the person that these changes are still
+    here. Pass it to `clearSeen` to delete them too.
+    `cleared.Remaining.Unreadable` means that Arca could not check what is
+    left, so do not say that the device is empty.
+  - Before you open the queue again in this tab, call `Release()` on the old
+    one. Otherwise `LimenQueue.own` answers `OwnedElsewhere`, because this tab
+    still holds the lock. Open the cache again too.
+  - A tab that still had the queue open keeps its changes in memory only. Its
+    next save fails as `Unavailable`, with `OwnedElsewhere` in the diagnostics,
+    and nothing is written. That tab must release the queue, open it again, and
+    queue its new changes again; until then, tell the person they are not kept.
+  - The database stays, with each queue's name and epoch and no changes.
+  - A browser without IndexedDB answers `Failed`: nothing was there to clear
+    in it. Check `Store.availability` first if you want to say so.
+  - A queue in localStorage is neither counted nor deleted.
+  - `LimenDevice.inspect host` gives the same counts without clearing.
+
+  `LimenDevice.clear host` still deletes both databases at once, unsent
+  changes included, whatever waits there. Keep it for erasing a device on purpose,
+  such as one whose queue cannot be read. It answers `Blocked` while another
+  tab holds a connection.
 - **Diagnostics.** `cache.Diagnostics()` reports the size against the
   budget, the evictions and the last failure.
 

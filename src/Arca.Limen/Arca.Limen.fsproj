@@ -28,6 +28,7 @@
     <Compile Include="IndexedDbQueue.fs" />
     <Compile Include="LimenQueue.fs" />
     <Compile Include="IndexedDbReadCache.fs" />
+    <Compile Include="LimenDevice.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Arca.Core/Arca.Core.fsproj" />

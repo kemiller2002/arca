@@ -46,6 +46,8 @@ type Page =
       Store: bool
       /// The read-cache conformance verdict, once run.
       Cache: string
+      /// What this tab last saw in the device's queues, and was told.
+      Seen: DeviceContents option
       Runs: int }
 
 let private ok result =
@@ -71,6 +73,7 @@ let initial (tag: string) =
       Coordination = false
       Store = false
       Cache = ""
+      Seen = None
       Runs = 0 }
 
 let private operation (key: string) =
@@ -84,6 +87,13 @@ let private operation (key: string) =
           IdempotencyKey = IdempotencyKey.create key |> ok }
         [ Change.Create(RelativePath.parse $"notes/{key}.json" |> ok, "{}") ]
     |> ok
+
+/// The account these fixtures queue for; `operation` records no account id.
+let private browser: SignOutAccount =
+    { Account = AccountId.ofActor (ActorId.create "browser" |> ok)
+      Legacy = Some "browser" }
+
+let private another = AccountId.ProviderSubject("github", "2002")
 
 let private failureText =
     function
@@ -103,6 +113,30 @@ let private ownershipText =
     | OwnershipState.OwnedElsewhere -> "fenced"
     | OwnershipState.ConnectionLost -> "connection-lost"
     | OwnershipState.Released -> "released"
+
+let private noticeText =
+    function
+    | QueueNotice.LocalQueueLost -> "lost"
+    | QueueNotice.LegacyQueuePending entries -> $"legacy {entries}"
+    | QueueNotice.LegacyQueueUnreadable -> "legacy unreadable"
+    | QueueNotice.LegacyQueueAdopted entries -> $"adopted {entries}"
+    | QueueNotice.IndexedDbQueuePending(Some people) -> $"indexeddb holds {people |> List.sumBy _.Unsent}"
+    | QueueNotice.IndexedDbQueuePending None -> "indexeddb holds unknown"
+
+let private refusalText =
+    function
+    | ClearRefusal.Waiting -> "waiting"
+    | ClearRefusal.Changed -> "changed"
+    | ClearRefusal.OtherAccounts -> "other accounts"
+    | ClearRefusal.Unreadable -> "unreadable"
+
+let private cleared (page: Page) (outcome: DeviceClearing) =
+    match outcome with
+    | DeviceClearing.Cleared done' ->
+        let cache = if Result.isOk done'.Cache then "cache deleted" else "cache kept"
+        { page with Seen = None; Last = $"cleared {done'.Deleted.Waiting}, {cache}" }
+    | DeviceClearing.Refused(reason, contents) -> { page with Seen = Some contents; Last = $"refused {refusalText reason} {contents.Waiting}" }
+    | DeviceClearing.Failed failure -> { page with Last = $"clear failed {failure.Code}" }
 
 let private opened (page: Page) (opening: QueueOpening) =
     async {
@@ -131,6 +165,40 @@ let onEvent (host: LimenHost) (page: Page) (name: string) =
         | "own", None ->
             let! opening = LimenQueue.own host options chrona
             return! opened page opening
+        | "own-any", None ->
+            // Every durability mode, as an application opens it, with the
+            // read cache giving up its space when storage is full.
+            let! cache = IndexedDbReadCache.openCache host IndexedDbReadCache.DefaultBudget
+            let free = cache |> Result.toOption |> Option.map _.FreeSpace
+            let! opening = LimenQueue.own host { QueueOptions.standard with FreeSpace = free } chrona
+            return! opened page opening
+        | "cache-one", _ ->
+            match! IndexedDbReadCache.openCache host IndexedDbReadCache.DefaultBudget with
+            | Error failure -> return { page with Last = $"cache {failure.Code}" }
+            | Ok cache ->
+                let! kept = cache.Store.Save(ReadCacheConformance.sample chrona "browser" "p" "t-1")
+                return { page with Last = if Result.isOk kept then "cached" else "not cached" }
+        | "enqueue-other", _ ->
+            let key = $"{page.Tag}-{page.Queue.NextSequence}"
+
+            match OfflineQueue.enqueueFor another DateTimeOffset.UnixEpoch (operation key) page.Queue with
+            | Ok(queue, _) -> return { page with Queue = queue; Last = $"enqueued {key}" }
+            | Error _ -> return { page with Last = "enqueue refused" }
+        | "clear-sent", _ ->
+            let! outcome = LimenDevice.clearSent host
+            return cleared page outcome
+        | "clear-seen", _
+        | "clear-everyone", _ ->
+            match page.Seen with
+            | None -> return { page with Last = "not told yet" }
+            | Some contents ->
+                let scope = if name = "clear-seen" then ClearScope.Account browser else ClearScope.EveryAccount
+                let! outcome = LimenDevice.clearSeen host scope contents
+                return cleared page outcome
+        | "erase", _ ->
+            match! LimenDevice.clear host with
+            | Ok() -> return { page with Last = "erased" }
+            | Error(database, _) -> return { page with Last = $"not erased: {database}" }
         | "take-over", _ ->
             let! opening = LimenQueue.takeOver host options chrona
             return! opened page opening
@@ -266,6 +334,21 @@ let private view (page: Page) =
       "entries", string page.Queue.Entries.Length
       "keys", (page.Queue.Entries |> List.map _.Operation.IdempotencyKey |> String.concat ",")
       "cache", page.Cache
+      "notices", (diagnostics |> Option.map (_.Notices >> List.map noticeText >> String.concat "; ") |> Option.defaultValue "")
+      "device",
+      (match page.Seen with
+       | None -> ""
+       | Some contents ->
+           contents.Queues
+           |> List.map (fun queue ->
+               match queue.Entries with
+               | None -> $"{queue.Namespace}: unreadable"
+               | Some people ->
+                   people
+                   |> List.map (fun person -> $"{person.AccountId |> Option.defaultValue person.Identity} {person.Unsent}")
+                   |> String.concat ", "
+                   |> sprintf "%s: %s" queue.Namespace)
+           |> String.concat "; ")
       "last", page.Last ]
 
 let reply (page: Page) (effects: (string * Effect) list) (handshake: (Utf8JsonWriter -> unit) option) =
