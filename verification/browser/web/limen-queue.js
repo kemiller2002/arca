@@ -19,7 +19,10 @@ class WasmEngineTransport {
   }
 
   async dispatch(message) {
-    return JSON.parse(this.#dispatch(JSON.stringify(message)));
+    const reply = JSON.parse(this.#dispatch(JSON.stringify(message)));
+    // A test may hold a reply's effects back, to run another tab in between.
+    await window.arcaHold?.(reply);
+    return reply;
   }
 }
 

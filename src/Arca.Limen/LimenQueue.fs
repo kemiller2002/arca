@@ -18,9 +18,11 @@ type QueueOptions =
       IndexedDbBudget: int64
       LocalStorageBudget: int64
       MemoryBudget: int64
-      /// Frees browser storage the queue needs: when a save fails on the
-      /// browser's quota, this runs (for example `IndexedDbCache.FreeSpace`,
-      /// evicting the read cache) and the save is tried once more (LCP-087).
+      /// Frees browser storage the queue needs: when opening the IndexedDB
+      /// queue or a save fails on the browser's quota, this runs (for example
+      /// `IndexedDbCache.FreeSpace`, evicting the read cache) and the write is
+      /// tried once more (LCP-087). It must give up only what can be rebuilt,
+      /// never unsent work.
       FreeSpace: (unit -> Async<bool>) option }
 
 /// What opening the offline queue produced (LCP-059, LCP-065). Only `Owned`
@@ -62,12 +64,9 @@ module QueueOptions =
 [<RequireQualifiedAccess>]
 module LimenQueue =
 
-    /// A store in localStorage or memory, with diagnostics tracked the same
-    /// way as the IndexedDB store's. The lock, when held, is released by
-    /// `Release`.
-    let tracked (host: LimenHost) (mode: DurabilityMode) (budget: int64) (handle: Limen.Contract.Coordination.Types.LockHandle option) (inner: QueueStore) =
+    let private trackedWith (notices: QueueNotice list) (host: LimenHost) (mode: DurabilityMode) (budget: int64) (handle: Limen.Contract.Coordination.Types.LockHandle option) (inner: QueueStore) =
         let epoch = 0L
-        let diagnostics = ref (QueueDiagnostics.create mode (OwnershipState.Owner epoch) budget [])
+        let diagnostics = ref (QueueDiagnostics.create mode (OwnershipState.Owner epoch) budget notices)
         let last = ref None
         let diagnose f = diagnostics.Value <- f diagnostics.Value
 
@@ -128,7 +127,7 @@ module LimenQueue =
 
         { Mode = mode
           Store = { Load = load; Save = save }
-          Notices = []
+          Notices = notices
           Diagnostics = fun () -> diagnostics.Value
           Discard = fun account queue -> discardWith (QueueSignOut.discard account) queue
           DiscardAccount = fun who queue -> discardWith (QueueSignOut.discardAccount who) queue
@@ -142,15 +141,28 @@ module LimenQueue =
                     diagnose (QueueDiagnostics.ownership OwnershipState.Released)
                 } }
 
-    let private memory (host: LimenHost) (options: QueueOptions) (ns: Namespace) handle =
-        tracked host DurabilityMode.MemoryOnly options.MemoryBudget handle (MemoryQueueStore.create options.MemoryBudget ns)
+    /// A store in localStorage or memory, with diagnostics tracked the same
+    /// way as the IndexedDB store's. The lock, when held, is released by
+    /// `Release`.
+    let tracked (host: LimenHost) (mode: DurabilityMode) (budget: int64) (handle: Limen.Contract.Coordination.Types.LockHandle option) (inner: QueueStore) =
+        trackedWith [] host mode budget handle inner
 
-    /// Tries each declared store in order, with the namespace's lock held.
+    let private memory (notices: QueueNotice list) (host: LimenHost) (options: QueueOptions) (ns: Namespace) handle =
+        trackedWith notices host DurabilityMode.MemoryOnly options.MemoryBudget handle (MemoryQueueStore.create options.MemoryBudget ns)
+
+    /// Tries each declared store in order, with the namespace's lock held. A
+    /// store used in place of IndexedDB reports what IndexedDB still holds.
     let private tryChoices (host: LimenHost) (options: QueueOptions) (ns: Namespace) (handle: Limen.Contract.Coordination.Types.LockHandle) =
         let unavailable store specific detail =
             AdapterFailure.create "open" store None FailureClass.Unavailable specific detail
 
-        let rec attempt choices (failures: AdapterFailure list) =
+        let rec attempt choices (failures: AdapterFailure list) (behind: QueueNotice list) =
+            let withoutIndexedDb rest specific detail =
+                async {
+                    let! left = IndexedDbQueue.unreachable host ns
+                    return! attempt rest (unavailable IndexedDbQueue.Database specific detail :: failures) (Option.toList left)
+                }
+
             async {
                 match choices with
                 | [] ->
@@ -158,27 +170,29 @@ module LimenQueue =
                     return QueueOpening.NothingUsable(List.rev failures)
                 | DurabilityChoice.IndexedDb :: rest ->
                     match! Store.availability host.Store with
-                    | Ok Availability.Available ->
-                        match! IndexedDbQueue.openOwned host options.IndexedDbBudget options.FreeSpace ns handle with
-                        | IndexedDbOpening.Opened queue -> return QueueOpening.Owned queue
-                        | IndexedDbOpening.Contended ->
+                    | Ok Availability.Available
+                    // No room for the probe: opening asks for space first.
+                    | Ok(Availability.Broken AdapterFailure.QuotaError) ->
+                        match! IndexedDbQueue.openReporting host options.IndexedDbBudget options.FreeSpace ns handle with
+                        | IndexedDbOpening.Opened queue, _ -> return QueueOpening.Owned queue
+                        | IndexedDbOpening.Contended, _ ->
                             do! QueueLock.release host.Lock handle
                             return QueueOpening.OwnedElsewhere
-                        | IndexedDbOpening.Failed failure -> return! attempt rest (failure :: failures)
-                    | Ok Availability.Missing -> return! attempt rest (unavailable IndexedDbQueue.Database "missing" "this browser has no IndexedDB" :: failures)
-                    | Ok(Availability.Refused reason) -> return! attempt rest (unavailable IndexedDbQueue.Database "refused" reason :: failures)
-                    | Ok(Availability.Broken reason) -> return! attempt rest (unavailable IndexedDbQueue.Database "broken" reason :: failures)
-                    | Error _ -> return! attempt rest (unavailable IndexedDbQueue.Database "no-store-pack" "the host offers no limen.store version 2" :: failures)
+                        | IndexedDbOpening.Failed failure, left -> return! attempt rest (failure :: failures) (Option.toList left)
+                    | Ok Availability.Missing -> return! withoutIndexedDb rest "missing" "this browser has no IndexedDB"
+                    | Ok(Availability.Refused reason) -> return! withoutIndexedDb rest "refused" reason
+                    | Ok(Availability.Broken reason) -> return! withoutIndexedDb rest "broken" reason
+                    | Error _ -> return! withoutIndexedDb rest "no-store-pack" "the host offers no limen.store version 2"
                 | DurabilityChoice.LocalStorage :: rest ->
                     match! host.LocalStorage(LocalStorageQueue.loadRequest ns) with
                     | LocalStorageOutcome.Success _ ->
                         let store = LocalStorageQueue.store host.LocalStorage options.LocalStorageBudget ns
-                        return QueueOpening.Owned(tracked host (DurabilityMode.LocalStorage options.LocalStorageBudget) options.LocalStorageBudget (Some handle) store)
-                    | LocalStorageOutcome.Failure _ -> return! attempt rest (unavailable "localStorage" "storage" "localStorage is unavailable" :: failures)
-                | DurabilityChoice.MemoryOnly :: _ -> return QueueOpening.Owned(memory host options ns (Some handle))
+                        return QueueOpening.Owned(trackedWith behind host (DurabilityMode.LocalStorage options.LocalStorageBudget) options.LocalStorageBudget (Some handle) store)
+                    | LocalStorageOutcome.Failure _ -> return! attempt rest (unavailable "localStorage" "storage" "localStorage is unavailable" :: failures) behind
+                | DurabilityChoice.MemoryOnly :: _ -> return QueueOpening.Owned(memory behind host options ns (Some handle))
             }
 
-        attempt options.Order []
+        attempt options.Order [] []
 
     let private opening (steal: bool) (host: LimenHost) (options: QueueOptions) (ns: Namespace) =
         async {
@@ -188,7 +202,13 @@ module LimenQueue =
                 // Memory is per tab, so it is never written by several tabs:
                 // it needs no lock. A durable store does.
                 if options.Order |> List.contains DurabilityChoice.MemoryOnly then
-                    return QueueOpening.Owned(memory host options ns None)
+                    let! left =
+                        if options.Order |> List.contains DurabilityChoice.IndexedDb then
+                            IndexedDbQueue.unowned host ns
+                        else
+                            async { return None }
+
+                    return QueueOpening.Owned(memory (Option.toList left) host options ns None)
                 else
                     return QueueOpening.OwnershipUnsupported
             | QueueLock.Held handle -> return! tryChoices host options ns handle

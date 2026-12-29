@@ -426,24 +426,3 @@ module IndexedDbReadCache =
                                         | _ -> return false
                                     } }
         }
-
-/// "Clear this device" (LCP-070, LCP-086): every Arca database in the
-/// application's namespace, the queue and the cache. Typed: Blocked while
-/// another tab holds a connection, never a silent partial clear.
-[<RequireQualifiedAccess>]
-module LimenDevice =
-
-    let clear (host: LimenHost) =
-        async {
-            let delete database =
-                async {
-                    match! Store.deleteDatabase host.Store Connection.NotOpened database with
-                    | Ok() -> return Ok()
-                    | Error DeleteFailure.VersionBlocked -> return Error(database, ReadCacheFailure.Blocked)
-                    | Error _ -> return Error(database, ReadCacheFailure.Unavailable)
-                }
-
-            match! delete IndexedDbQueue.Database with
-            | Error failure -> return Error failure
-            | Ok() -> return! delete IndexedDbReadCache.Database
-        }
